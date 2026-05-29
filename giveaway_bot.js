@@ -322,3 +322,13 @@ if (!BOT_TOKEN) {
     process.exit(1);
 }
 client.login(BOT_TOKEN);
+
+const http = require('http');
+const PORT = process.env.PORT || 3000; // 렌더가 지정해주는 포트나 기본 3000번 포트 사용
+
+http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('봇이 정상 작동 중입니다!');
+}).listen(PORT, () => {
+    console.log(`📡 렌더 타임아웃 방지용 가짜 웹 서버가 ${PORT}번 포트에서 열렸습니다.`);
+});
