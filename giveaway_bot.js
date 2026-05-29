@@ -14,8 +14,8 @@ const {
     MessageFlags
 } = require('discord.js');
 const { MongoClient } = require('mongodb'); 
+const http = require('http');
 
-// 🔒 [보안 패치] 소스코드에서 토큰과 DB 주소를 지우고 서버 환경변수에서 긁어오도록 변경!
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const MONGO_URI = process.env.MONGO_URI;
 
@@ -30,17 +30,17 @@ const client = new Client({
 
 let dbClient;
 let eventCollection;
+let historyCollection; // 📂 [추가] 추첨 기록을 저장할 새 컬렉션 변수
 
 async function connectToDatabase() {
     try {
-        if (!MONGO_URI) {
-            throw new Error("환경변수 MONGO_URI가 설정되지 않았습니다.");
-        }
+        if (!MONGO_URI) throw new Error("환경변수 MONGO_URI가 설정되지 않았습니다.");
         dbClient = new MongoClient(MONGO_URI);
         await dbClient.connect();
         const db = dbClient.db('GiveawayBotDB'); 
         eventCollection = db.collection('active_events'); 
-        console.log('🌐 MongoDB Atlas 클라우드 데이터베이스 연결 완료!');
+        historyCollection = db.collection('draw_history'); // 📂 draw_history 테이블 활성화
+        console.log('🌐 MongoDB Atlas 클라우드 데이터베이스 연동 완료!');
     } catch (err) {
         console.error('❌ DB 연결 중 치명적인 오류 발생:', err);
         process.exit(1); 
@@ -50,8 +50,8 @@ async function connectToDatabase() {
 const EVENT_COMMAND = {
     name: '이벤트',
     description: '새로운 이벤트를 생성합니다.',
-    dm_permission: false, // 🚫 1:1 DM 창에서 명령어 사용 금지
-    default_member_permissions: "8", // 🔒 관리자(Administrator) 권한 보유자만 명령어 노출
+    dm_permission: false, 
+    default_member_permissions: "8", 
     options: [
         {
             name: '이벤트제목',
@@ -69,7 +69,6 @@ client.once(Events.ClientReady, async () => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
-    // 🚫 명령어가 실행된 곳이 디코 서버(Guild)가 아니면 즉시 차단
     if (!interaction.guild) {
         if (interaction.isRepliable()) {
             return interaction.reply({ content: '❌ 이 명령어는 디스코드 서버 내 채널에서만 사용할 수 있습니다.', flags: [MessageFlags.Ephemeral] });
@@ -77,7 +76,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return;
     }
 
-    // 🔒 관리자 권한 이중 검증 잠금장치
     if (interaction.isChatInputCommand() && interaction.commandName === '이벤트') {
         if (!interaction.memberPermissions?.has('Administrator')) {
             return interaction.reply({ content: '⚠️ 이 명령어는 서버 관리자만 사용할 수 있습니다.', flags: [MessageFlags.Ephemeral] });
@@ -87,7 +85,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // [A] /이벤트 명령어 입력 -> 모달창 출력
     if (interaction.isChatInputCommand() && interaction.commandName === '이벤트') {
         const title = interaction.options.getString('이벤트제목');
-
         const modal = new ModalBuilder()
             .setCustomId(`event_create_modal:${title}`)
             .setTitle('이벤트 상세 내용 입력');
@@ -135,7 +132,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return;
     }
 
-    // [C] 버튼 컴포넌트 상호작용 (참여 / 취소 / 추첨요청)
+    // [C] 버튼 컴포넌트 상호작용
     if (interaction.isButton()) {
         const eventId = interaction.message.id;
         const eventData = await eventCollection.findOne({ _id: eventId });
@@ -148,7 +145,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const member = await interaction.guild.members.fetch(userId);
         const userNickname = member.nickname || member.user.displayName;
 
-        // 1. 참여하기
         if (interaction.customId === 'btn_join') {
             const isAlreadyJoined = eventData.participants.some(p => p.id === userId);
             if (isAlreadyJoined) {
@@ -165,7 +161,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return interaction.reply({ content: `이벤트 참여가 완료되었습니다.`, flags: [MessageFlags.Ephemeral] });
         }
 
-        // 2. 참여취소
         if (interaction.customId === 'btn_cancel') {
             const isJoined = eventData.participants.some(p => p.id === userId);
             if (!isJoined) {
@@ -182,7 +177,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return interaction.reply({ content: '이벤트 참여를 취소했습니다.', flags: [MessageFlags.Ephemeral] });
         }
 
-        // 3. 추첨하기 버튼
         if (interaction.customId === 'btn_draw') {
             if (eventData.creatorId !== userId) {
                 return interaction.reply({ content: '이 버튼은 이벤트를 주최한 관리자만 누를 수 있습니다.', flags: [MessageFlags.Ephemeral] });
@@ -227,7 +221,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
     }
 
-    // [D] 추첨 처리 및 DM 발송
+    // [D] 추첨 처리 및 DM 발송 + 💾 영구 히스토리 백업 기능 추가
     if (interaction.isModalSubmit() && interaction.customId.startsWith('draw_modal:')) {
         const eventId = interaction.customId.split(':')[1];
         const eventData = await eventCollection.findOne({ _id: eventId });
@@ -264,11 +258,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const winners = participantArray.slice(0, drawCount);
         const successReport = [];
         const failReport = [];
+        const dbHistoryRecords = []; // DB 백업용 배열 생성
 
         for (let i = 0; i < winners.length; i++) {
             const winner = winners[i];
             const assignedCode = itemCodes[i];
             const fullDMMessage = `**${eventData.title}** 당첨을 축하드립니다!\n\n${dmTemplate}\n\n**쿠폰코드:** \`${assignedCode}\``;
+
+            let isSuccess = true;
 
             try {
                 const targetUser = await client.users.fetch(winner.id);
@@ -277,9 +274,26 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 await new Promise(resolve => setTimeout(resolve, 200)); 
             } catch (err) {
                 console.error(`DM 발송 실패 (${winner.nickname}):`, err);
-                failReport.push(`❌ **${winner.nickname}** (<@${winner.id}>) ➡️ 미발송 코드: \`${assignedCode}\` (이유: DM 차단 혹은 레이트 리밋)`);
+                failReport.push(`❌ **${winner.nickname}** (<@${winner.id}>) ➡️ 미발송 코드: \`${assignedCode}\``);
+                isSuccess = false;
             }
+
+            // 💾 유저별 매칭 결과 객체 빌드
+            dbHistoryRecords.push({
+                userId: winner.id,
+                nickname: winner.nickname,
+                providedCode: assignedCode,
+                status: isSuccess ? "SUCCESS" : "FAILED"
+            });
         }
+
+        // 💾 [DB 기록] 완전히 파기하기 전, draw_history 컬렉션에 전체 매칭 테이블 아카이브 저장
+        await historyCollection.insertOne({
+            eventId: eventId,
+            eventTitle: eventData.title,
+            drawDate: new Date(),
+            results: dbHistoryRecords
+        });
 
         const resultEmbed = new EmbedBuilder()
             .setColor('#ED4245')
@@ -301,7 +315,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         let reportContent = `### 봇 DM 전송 최종 결과 리포트\n• 총 추첨 인원: ${drawCount}명\n• 발송 성공: ${successReport.length}명 / 발송 실패: ${failReport.length}명\n\n`;
         if (successReport.length > 0) reportContent += `**[전송 성공 명단]**\n${successReport.join('\n')}\n\n`;
         if (failReport.length > 0) {
-            reportContent += `**[전송 실패 명단 및 유실 방지 코드 목록]**\n${failReport.join('\n')}`;
+            reportContent += `**[전송 실패 명단 및 유실 방지 코드 목록]**\n${failReport.join('\n')}\n*(이 내용은 데이터베이스 기록(draw_history)에도 안전하게 백업되었습니다!)*`;
         } else {
             reportContent += `모두에게 정상적으로 누락 없이 DM 발송이 완료되었습니다!`;
         }
@@ -323,9 +337,8 @@ if (!BOT_TOKEN) {
 }
 client.login(BOT_TOKEN);
 
-const http = require('http');
-const PORT = process.env.PORT || 3000; // 렌더가 지정해주는 포트나 기본 3000번 포트 사용
-
+// 📡 렌더(Render) 타임아웃 방지용 가짜 웹 서버 활성화 (꼼수 코드)
+const PORT = process.env.PORT || 3000;
 http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('봇이 정상 작동 중입니다!');
