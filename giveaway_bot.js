@@ -146,15 +146,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const userNickname = member.nickname || member.user.displayName;
 
         if (interaction.customId === 'btn_join') {
-            const isAlreadyJoined = eventData.participants.some(p => p.id === userId);
-            if (isAlreadyJoined) {
-                return interaction.reply({ content: '이미 이 이벤트에 참여하셨습니다.', flags: [MessageFlags.Ephemeral] });
-            }
-
-            await eventCollection.updateOne(
-                { _id: eventId },
+            // [개선] 원자적 업데이트: 유저가 없을 때만 push 하도록 쿼리 조건 추가
+            const result = await eventCollection.updateOne(
+                { _id: eventId, "participants.id": { $ne: userId } }, 
                 { $push: { participants: { id: userId, nickname: userNickname } } }
             );
+
+            if (result.matchedCount === 0) {
+                // 이미 참여했거나 이벤트가 사라진 경우
+                const checkExists = await eventCollection.findOne({ _id: eventId });
+                if (!checkExists) return interaction.reply({ content: '존재하지 않거나 종료된 이벤트입니다.', flags: [MessageFlags.Ephemeral] });
+                return interaction.reply({ content: '이미 이 이벤트에 참여하셨습니다.', flags: [MessageFlags.Ephemeral] });
+            }
 
             const updatedData = await eventCollection.findOne({ _id: eventId });
             await updateEventEmbed(interaction.message, updatedData);
@@ -162,15 +165,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
 
         if (interaction.customId === 'btn_cancel') {
-            const isJoined = eventData.participants.some(p => p.id === userId);
-            if (!isJoined) {
-                return interaction.reply({ content: '참여 중인 상태가 아닙니다.', flags: [MessageFlags.Ephemeral] });
-            }
-
-            await eventCollection.updateOne(
-                { _id: eventId },
+            // [개선] 원자적 업데이트: 유저가 있을 때만 pull 하도록 쿼리 조건 추가
+            const result = await eventCollection.updateOne(
+                { _id: eventId, "participants.id": userId },
                 { $pull: { participants: { id: userId } } }
             );
+
+            if (result.matchedCount === 0) {
+                return interaction.reply({ content: '참여 중인 상태가 아닙니다.', flags: [MessageFlags.Ephemeral] });
+            }
 
             const updatedData = await eventCollection.findOne({ _id: eventId });
             await updateEventEmbed(interaction.message, updatedData);
