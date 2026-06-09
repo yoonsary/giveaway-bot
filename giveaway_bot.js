@@ -14,10 +14,20 @@ const {
     MessageFlags
 } = require('discord.js');
 const { MongoClient } = require('mongodb'); 
+const { createClient } = require('@supabase/supabase-js');
 const http = require('http');
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const MONGO_URI = process.env.MONGO_URI;
+
+// [추가] Supabase 설정
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const ORDER_CHANNEL_ID = process.env.ORDER_CHANNEL_ID;
+
+const supabase = (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) 
+    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) 
+    : null;
 
 const client = new Client({
     intents: [
@@ -47,6 +57,44 @@ async function connectToDatabase() {
     }
 }
 
+// [추가] 주문 알림 처리 함수
+async function handleOrderNotification(order) {
+    try {
+        if (!ORDER_CHANNEL_ID) return console.warn('⚠️ ORDER_CHANNEL_ID가 설정되지 않아 주문 알림을 보낼 수 없습니다.');
+        
+        const channel = await client.channels.fetch(ORDER_CHANNEL_ID).catch(() => null);
+        if (!channel) return console.error('❌ 주문 알림 채널을 찾을 수 없습니다.');
+
+        const embed = new EmbedBuilder()
+            .setColor('#0099ff')
+            .setTitle(`🔔 새로운 주문 접수 (No. ${order.order_no})`)
+            .addFields(
+                { name: '주문자', value: order.buyer_name || '알 수 없음', inline: true },
+                { name: '입금자명', value: order.depositor_name || order.buyer_name || '알 수 없음', inline: true },
+                { name: '결제 금액', value: `${order.total_amount?.toLocaleString()}원`, inline: true },
+                { name: '연락처', value: order.phone || '없음', inline: true },
+                { name: '주문 상품', value: order.items_summary || '없음' },
+                { name: '메모', value: order.memo || '없음' }
+            )
+            .setTimestamp();
+
+        const row = new ActionRowBuilder().addComponents(
+            new ButtonBuilder()
+                .setCustomId(`order_confirm:${order.id}`)
+                .setLabel('입금 확인 (결제 완료)')
+                .setStyle(ButtonStyle.Success),
+            new ButtonBuilder()
+                .setCustomId(`order_cancel:${order.id}`)
+                .setLabel('주문 취소')
+                .setStyle(ButtonStyle.Danger)
+        );
+
+        await channel.send({ embeds: [embed], components: [row] });
+    } catch (err) {
+        console.error('❌ 주문 알림 발송 중 오류:', err);
+    }
+}
+
 const EVENT_COMMAND = {
     name: '이벤트',
     description: '새로운 이벤트를 생성합니다.',
@@ -66,6 +114,22 @@ client.once(Events.ClientReady, async () => {
     console.log(`✅ 봇 로그인 완료: ${client.user.tag}`);
     await client.application.commands.set([EVENT_COMMAND]);
     await connectToDatabase(); 
+
+    // [추가] Supabase Realtime 리스너 설정
+    if (supabase) {
+        console.log('🔗 Supabase Realtime 연결 시도 중...');
+        supabase
+            .channel('orders_channel')
+            .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, payload => {
+                console.log('📦 새 주문 감지:', payload.new.order_no);
+                handleOrderNotification(payload.new);
+            })
+            .subscribe((status) => {
+                console.log(`📡 Supabase Realtime 상태: ${status}`);
+            });
+    } else {
+        console.warn('⚠️ Supabase 설정이 없어 Realtime 기능을 사용할 수 없습니다.');
+    }
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -134,6 +198,54 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     // [C] 버튼 컴포넌트 상호작용
     if (interaction.isButton()) {
+        // [추가] 주문 확인 버튼 처리
+        if (interaction.customId.startsWith('order_confirm:')) {
+            const orderId = interaction.customId.split(':')[1];
+            await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+
+            try {
+                const { error } = await supabase
+                    .from('orders')
+                    .update({ status: 'paid', cancel_reason: null })
+                    .eq('id', orderId);
+
+                if (error) throw error;
+
+                const originalEmbed = interaction.message.embeds[0];
+                const orderNo = originalEmbed.title.match(/No\. (ORD-[\d-]+)/)?.[1] || "알 수 없음";
+                
+                const updatedEmbed = EmbedBuilder.from(originalEmbed)
+                    .setTitle(`✅ 입금 확인 완료 (No. ${orderNo})`)
+                    .setColor('#2ecc71');
+                
+                await interaction.message.edit({ embeds: [updatedEmbed], components: [] });
+                await interaction.editReply({ content: '✅ 입금 확인(결제 완료) 처리가 완료되었습니다.' });
+            } catch (err) {
+                console.error('입금 확인 처리 중 오류:', err);
+                await interaction.editReply({ content: '❌ 처리 중 오류가 발생했습니다.' });
+            }
+            return;
+        }
+
+        // [추가] 주문 취소 버튼 처리 (모달 띄우기)
+        if (interaction.customId.startsWith('order_cancel:')) {
+            const orderId = interaction.customId.split(':')[1];
+            const modal = new ModalBuilder()
+                .setCustomId(`order_cancel_modal:${orderId}`)
+                .setTitle('주문 취소 사유 입력');
+
+            const reasonInput = new TextInputBuilder()
+                .setCustomId('cancel_reason')
+                .setLabel('취소 사유를 입력해주세요')
+                .setStyle(TextInputStyle.Paragraph)
+                .setPlaceholder('예: 재고 부족, 입금 미확인 등')
+                .setRequired(true);
+
+            modal.addComponents(new ActionRowBuilder().addComponents(reasonInput));
+            await interaction.showModal(modal);
+            return;
+        }
+
         const eventId = interaction.message.id;
         const eventData = await eventCollection.findOne({ _id: eventId });
 
@@ -324,6 +436,75 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
 
         await interaction.editReply({ content: reportContent });
+        return;
+    }
+
+    // [추가] 주문 취소 모달 제출 처리
+    if (interaction.isModalSubmit() && interaction.customId.startsWith('order_cancel_modal:')) {
+        const orderId = interaction.customId.split(':')[1];
+        const reason = interaction.fields.getTextInputValue('cancel_reason');
+
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+
+        try {
+            // 1. 기존 주문 정보 가져오기 (재고 복구를 위해)
+            const { data: order, error: fetchError } = await supabase
+                .from('orders')
+                .select('*')
+                .eq('id', orderId)
+                .single();
+
+            if (fetchError) throw fetchError;
+
+            // 2. 재고 복구 로직 (이미 취소된 상태가 아닐 때만)
+            if (order.status !== 'cancelled') {
+                const items = order.order_items || [];
+                for (const item of items) {
+                    try {
+                        const { data: prod, error: pError } = await supabase
+                            .from('products')
+                            .select('inventory, status')
+                            .eq('id', item.id)
+                            .single();
+                        
+                        if (!pError && prod) {
+                            const restoredInventory = (prod.inventory || 0) + item.quantity;
+                            const updateData = { inventory: restoredInventory };
+                            if (prod.status === 'sold_out' && restoredInventory > 0) {
+                                updateData.status = 'on_sale';
+                            }
+                            await supabase.from('products').update(updateData).eq('id', item.id);
+                        }
+                    } catch (err) {
+                        console.error(`재고 복구 실패 (상품 ID: ${item.id}):`, err);
+                    }
+                }
+            }
+
+            // 3. 주문 상태 업데이트
+            const { error: updateError } = await supabase
+                .from('orders')
+                .update({ status: 'cancelled', cancel_reason: reason })
+                .eq('id', orderId);
+
+            if (updateError) throw updateError;
+
+            // 메시지 수정 (상태 업데이트 및 버튼 제거)
+            const originalEmbed = interaction.message.embeds[0];
+            const orderNo = originalEmbed.title.match(/No\. (ORD-[\d-]+)/)?.[1] || "알 수 없음";
+            
+            const updatedEmbed = EmbedBuilder.from(originalEmbed)
+                .setTitle(`❌ 주문 취소 완료 (No. ${orderNo})`)
+                .setColor('#e74c3c')
+                .addFields({ name: '취소 사유', value: reason });
+            
+            await interaction.message.edit({ embeds: [updatedEmbed], components: [] });
+            await interaction.editReply({ content: `✅ 주문(No. ${orderNo})이 성공적으로 취소되었습니다.` });
+        } catch (err) {
+            console.error('주문 취소 처리 중 오류:', err);
+            await interaction.editReply({ content: '❌ 취소 처리 중 오류가 발생했습니다.' });
+        }
+        return;
     }
 });
 
