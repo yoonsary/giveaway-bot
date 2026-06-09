@@ -206,9 +206,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
             await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
 
             try {
+                // 관리자 페이지와 동일하게 status를 'completed'로 변경하고 취소 사유를 비웁니다.
                 const { error } = await supabase
                     .from('orders')
-                    .update({ status: 'paid', cancel_reason: null })
+                    .update({ status: 'completed', cancel_reason: null })
                     .eq('id', orderId);
 
                 if (error) throw error;
@@ -216,15 +217,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 const originalEmbed = interaction.message.embeds[0];
                 const orderNo = originalEmbed.title.match(/No\. (ORD-[\d-]+)/)?.[1] || "알 수 없음";
                 
+                // 관리자 페이지 UI와 동일하게 제목 및 색상 변경
                 const updatedEmbed = EmbedBuilder.from(originalEmbed)
-                    .setTitle(`✅ 입금 확인 완료 (No. ${orderNo})`)
-                    .setColor('#2ecc71');
+                    .setTitle(`✅ 결제 완료 (No. ${orderNo})`)
+                    .setColor('#1E40AF') // 관리자 페이지 completed 색상
+                    .setFields(originalEmbed.fields);
                 
                 await interaction.message.edit({ embeds: [updatedEmbed], components: [] });
-                await interaction.editReply({ content: '✅ 입금 확인(결제 완료) 처리가 완료되었습니다.' });
+                await interaction.editReply({ content: `✅ 주문(No. ${orderNo})이 '결제 완료' 상태로 변경되었습니다.` });
+                console.log(`[COMPLETED] 주문 결제 완료 처리됨: ${orderNo}`);
             } catch (err) {
                 console.error('입금 확인 처리 중 오류:', err);
-                await interaction.editReply({ content: '❌ 처리 중 오류가 발생했습니다.' });
+                await interaction.editReply({ content: '❌ 처리 중 오류가 발생했습니다. DB 연결을 확인해주세요.' });
             }
             return;
         }
