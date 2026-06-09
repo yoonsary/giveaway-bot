@@ -65,6 +65,14 @@ async function handleOrderNotification(order) {
         const channel = await client.channels.fetch(ORDER_CHANNEL_ID).catch(() => null);
         if (!channel) return console.error('❌ 주문 알림 채널을 찾을 수 없습니다.');
 
+        // [추가] 주문 상품 목록 포맷팅
+        let itemsDisplay = order.items_summary || '없음';
+        if (order.order_items && Array.isArray(order.order_items)) {
+            itemsDisplay = order.order_items
+                .map(item => `• ${item.name} (${item.quantity}개)`)
+                .join('\n');
+        }
+
         const embed = new EmbedBuilder()
             .setColor('#0099ff')
             .setTitle(`🔔 새로운 주문 접수 (No. ${order.order_no})`)
@@ -73,7 +81,7 @@ async function handleOrderNotification(order) {
                 { name: '입금자명', value: order.depositor_name || order.buyer_name || '알 수 없음', inline: true },
                 { name: '결제 금액', value: `${order.total_amount?.toLocaleString()}원`, inline: true },
                 { name: '연락처', value: order.phone || '없음', inline: true },
-                { name: '주문 상품', value: order.items_summary || '없음' },
+                { name: '주문 상품', value: itemsDisplay },
                 { name: '메모', value: order.memo || '없음' }
             )
             .setTimestamp();
