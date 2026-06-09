@@ -59,25 +59,11 @@ async function connectToDatabase() {
 
 // [추가] 주문 알림 처리 함수
 async function handleOrderNotification(order) {
-    console.log(`📨 [DEBUG] 알림 발송 시도 중... 주문번호: ${order.order_no}`);
     try {
-        if (!ORDER_CHANNEL_ID) {
-            console.warn('⚠️ [DEBUG] ORDER_CHANNEL_ID 변수가 비어있습니다.');
-            return;
-        }
+        if (!ORDER_CHANNEL_ID) return console.warn('⚠️ ORDER_CHANNEL_ID가 설정되지 않아 주문 알림을 보낼 수 없습니다.');
         
-        console.log(`🔍 [DEBUG] 채널 ID ${ORDER_CHANNEL_ID} fetch 시도...`);
-        const channel = await client.channels.fetch(ORDER_CHANNEL_ID).catch(err => {
-            console.error(`❌ [DEBUG] 채널 fetch 실패: ${err.message}`);
-            return null;
-        });
-
-        if (!channel) {
-            console.error('❌ [DEBUG] 채널을 찾을 수 없습니다. ID와 봇의 채널 접근 권한을 확인하세요.');
-            return;
-        }
-
-        console.log(`✅ [DEBUG] 채널 확인됨: #${channel.name}. 메시지 전송 중...`);
+        const channel = await client.channels.fetch(ORDER_CHANNEL_ID).catch(() => null);
+        if (!channel) return console.error('❌ 주문 알림 채널을 찾을 수 없습니다.');
 
         const embed = new EmbedBuilder()
             .setColor('#0099ff')
@@ -104,9 +90,9 @@ async function handleOrderNotification(order) {
         );
 
         await channel.send({ embeds: [embed], components: [row] });
-        console.log(`✨ [DEBUG] 주문 알림 전송 완료! (No. ${order.order_no})`);
+        console.log(`✅ 주문 알림 전송 완료: ${order.order_no}`);
     } catch (err) {
-        console.error('❌ [DEBUG] 알림 발송 프로세스 중 치명적 오류:', err);
+        console.error('❌ 주문 알림 발송 중 오류:', err);
     }
 }
 
