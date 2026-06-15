@@ -2,6 +2,7 @@
   "dependencies": {
     "discord.js": "^14.25.1",
     "mongodb": "^7.2.0",
-    "@supabase/supabase-js": "^2.43.4"
+    "@supabase/supabase-js": "^2.43.4",
+    "dotenv": "^16.4.5"
   }
 }

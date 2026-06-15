@@ -16,6 +16,7 @@ const {
 const { MongoClient } = require('mongodb'); 
 const { createClient } = require('@supabase/supabase-js');
 const http = require('http');
+require('dotenv').config(); // 📂 [추가] .env 파일 지원
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const MONGO_URI = process.env.MONGO_URI;
@@ -24,6 +25,13 @@ const MONGO_URI = process.env.MONGO_URI;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const ORDER_CHANNEL_ID = process.env.ORDER_CHANNEL_ID;
+
+console.log('🛠️ [DEBUG] 환경변수 로드 상태:');
+console.log(`- SUPABASE_URL: ${SUPABASE_URL ? '✅ 설정됨' : '❌ 미설정'}`);
+console.log(`- SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY ? '✅ 설정됨' : '❌ 미설정'}`);
+console.log(`- ORDER_CHANNEL_ID: ${ORDER_CHANNEL_ID ? '✅ 설정됨' : '❌ 미설정'}`);
+console.log(`- BOT_TOKEN: ${BOT_TOKEN ? '✅ 설정됨' : '❌ 미설정'}`);
+console.log(`- MONGO_URI: ${MONGO_URI ? '✅ 설정됨' : '❌ 미설정'}`);
 
 const supabase = (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) 
     ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) 
@@ -127,15 +135,25 @@ client.once(Events.ClientReady, async () => {
     // [추가] Supabase Realtime 리스너 설정
     if (supabase) {
         console.log('🔗 Supabase Realtime 연결 시도 중...');
-        supabase
-            .channel('orders_channel')
+        const ordersChannel = supabase.channel('orders_channel');
+        
+        ordersChannel
             .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, payload => {
-                console.log('📦 [DEBUG] Supabase INSERT 감지됨:', JSON.stringify(payload, null, 2));
+                console.log('📦 [DEBUG] Supabase INSERT 감지됨!');
+                console.log('- Payload:', JSON.stringify(payload, null, 2));
                 handleOrderNotification(payload.new);
             })
             .subscribe((status, err) => {
                 console.log(`📡 [DEBUG] Supabase Realtime 구독 상태: ${status}`);
-                if (err) console.error('❌ [DEBUG] Supabase 구독 오류:', err);
+                if (err) {
+                    console.error('❌ [DEBUG] Supabase 구독 오류:', err);
+                }
+                if (status === 'SUBSCRIBED') {
+                    console.log('✅ [DEBUG] 주문 알림 수신 대기 중... (public.orders table)');
+                }
+                if (status === 'CHANNEL_ERROR') {
+                    console.error('❌ [DEBUG] 채널 에러 발생! Supabase Dashboard에서 "Realtime"이 활성화되어 있는지 확인하세요.');
+                }
             });
     } else {
         console.warn('⚠️ Supabase 설정이 없어 Realtime 기능을 사용할 수 없습니다.');
