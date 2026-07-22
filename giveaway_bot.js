@@ -11,7 +11,8 @@ const {
     ModalBuilder,
     TextInputBuilder,
     TextInputStyle,
-    MessageFlags
+    MessageFlags,
+    PermissionFlagsBits
 } = require('discord.js');
 const { MongoClient } = require('mongodb'); 
 const { createClient } = require('@supabase/supabase-js');
@@ -25,11 +26,13 @@ const MONGO_URI = process.env.MONGO_URI;
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const ORDER_CHANNEL_ID = process.env.ORDER_CHANNEL_ID;
+const TIMEOUT_CHANNEL_ID = process.env.TIMEOUT_CHANNEL_ID;
 
 console.log('🛠️ [DEBUG] 환경변수 로드 상태:');
 console.log(`- SUPABASE_URL: ${SUPABASE_URL ? '✅ 설정됨' : '❌ 미설정'}`);
 console.log(`- SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY ? '✅ 설정됨' : '❌ 미설정'}`);
 console.log(`- ORDER_CHANNEL_ID: ${ORDER_CHANNEL_ID ? '✅ 설정됨' : '❌ 미설정'}`);
+console.log(`- TIMEOUT_CHANNEL_ID: ${TIMEOUT_CHANNEL_ID ? '✅ 설정됨' : '❌ 미설정'}`);
 console.log(`- BOT_TOKEN: ${BOT_TOKEN ? '✅ 설정됨' : '❌ 미설정'}`);
 console.log(`- MONGO_URI: ${MONGO_URI ? '✅ 설정됨' : '❌ 미설정'}`);
 
@@ -537,6 +540,43 @@ client.on(Events.InteractionCreate, async (interaction) => {
             await interaction.editReply({ content: '❌ 취소 처리 중 오류가 발생했습니다.' });
         }
         return;
+    }
+});
+
+// [추가] 지정 채널 메시지 감지: 비관리자 대상 1시간 타임아웃 및 메시지 삭제 처리
+client.on(Events.MessageCreate, async (message) => {
+    try {
+        // 서버 채널이 아니거나 봇 메시지인 경우 무시
+        if (!message.guild || message.author.bot) return;
+
+        // 환경변수 TIMEOUT_CHANNEL_ID가 설정되어 있지 않으면 무시
+        if (!TIMEOUT_CHANNEL_ID) return;
+
+        // 콤마(,)로 구분된 복수 채널 ID 지원
+        const targetChannelIds = TIMEOUT_CHANNEL_ID.split(',').map(id => id.trim());
+        if (!targetChannelIds.includes(message.channel.id)) return;
+
+        // 멤버 객체 확인
+        const member = message.member || await message.guild.members.fetch(message.author.id).catch(() => null);
+        if (!member) return;
+
+        // 관리자 권한을 가진 인원은 제외
+        if (member.permissions.has(PermissionFlagsBits.Administrator) || member.permissions.has('Administrator')) {
+            return;
+        }
+
+        // 1. 작성된 채팅 메시지 삭제
+        await message.delete().catch(err => console.error('❌ [타임아웃 기능] 메시지 삭제 실패:', err));
+
+        // 2. 해당 인원에게 1시간 타임아웃 부여 (60분 * 60초 * 1000ms = 3,600,000ms)
+        const ONE_HOUR_MS = 60 * 60 * 1000;
+        await member.timeout(ONE_HOUR_MS, '지정 채널 채팅 입력 금지 규정 위반 (1시간 타임아웃)').catch(err => {
+            console.error(`❌ [타임아웃 기능] ${member.user.tag} 타임아웃 부여 실패:`, err.message);
+        });
+
+        console.log(`🚨 [타임아웃 적용] 채널(${message.channel.id})에서 ${member.user.tag}(${member.id}) 님이 채팅을 작성하여 1시간 타임아웃 부여 및 메시지 삭제를 완료했습니다.`);
+    } catch (err) {
+        console.error('❌ 타임아웃 채널 이벤트 처리 중 오류:', err);
     }
 });
 
