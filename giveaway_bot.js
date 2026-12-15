@@ -51,6 +51,9 @@ const client = new Client({
 
 let dbClient;
 let eventCollection;
+let participantCollection;
+const countRefreshTimers = new Map();
+const COUNT_REFRESH_DELAY_MS = 3000;
 let historyCollection; // 📂 [추가] 추첨 기록을 저장할 새 컬렉션 변수
 
 async function connectToDatabase() {
@@ -60,12 +63,50 @@ async function connectToDatabase() {
         await dbClient.connect();
         const db = dbClient.db('GiveawayBotDB'); 
         eventCollection = db.collection('active_events'); 
+        participantCollection = db.collection('event_participants');
         historyCollection = db.collection('draw_history'); // 📂 draw_history 테이블 활성화
+        await participantCollection.createIndex({ eventId: 1, userId: 1 }, { unique: true });
+        await migrateEmbeddedParticipants();
         console.log('🌐 MongoDB Atlas 클라우드 데이터베이스 연동 완료!');
     } catch (err) {
         console.error('❌ DB 연결 중 치명적인 오류 발생:', err);
         process.exit(1); 
     }
+}
+
+async function migrateEmbeddedParticipants() {
+    const cursor = eventCollection.find({ participants: { $exists: true } });
+    for await (const event of cursor) {
+        const oldList = Array.isArray(event.participants) ? event.participants : [];
+        if (oldList.length) {
+            const docs = oldList.map(p => ({ eventId: event._id, userId: String(p.id), nickname: p.nickname || 'Unknown' }));
+            try {
+                await participantCollection.insertMany(docs, { ordered: false });
+            } catch (err) {
+                if (err.code !== 11000 && !err.writeErrors?.every(e => e.code === 11000)) throw err;
+            }
+        }
+        const participantCount = await participantCollection.countDocuments({ eventId: event._id });
+        await eventCollection.updateOne({ _id: event._id }, { $set: { participantCount }, $unset: { participants: '' } });
+    }
+}
+
+function scheduleCountRefresh(message, eventId) {
+    if (countRefreshTimers.has(eventId)) return;
+    const timer = setTimeout(async () => {
+        countRefreshTimers.delete(eventId);
+        try {
+            const exists = await eventCollection.findOne({ _id: eventId }, { projection: { _id: 1 } });
+            if (exists) {
+                const participantCount = await participantCollection.countDocuments({ eventId });
+                await updateEventEmbed(message, { participantCount });
+            }
+        } catch (err) {
+            console.error(`[GIVEAWAY] 참여 인원 표시 갱신 실패 (${eventId}):`, err);
+        }
+    }, COUNT_REFRESH_DELAY_MS);
+    timer.unref?.();
+    countRefreshTimers.set(eventId, timer);
 }
 
 // [추가] 주문 알림 처리 함수
@@ -222,7 +263,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
             creatorId: interaction.user.id,
             title: title,
             content: content,
-            participants: [] 
+            participantCount: 0,
+            createdAt: new Date()
         });
         return;
     }
@@ -282,56 +324,49 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
 
         const eventId = interaction.message.id;
-        const eventData = await eventCollection.findOne({ _id: eventId });
-
-        if (!eventData) {
-            return interaction.reply({ content: '존재하지 않거나 종료된 이벤트입니다.', flags: [MessageFlags.Ephemeral] });
-        }
-
         const userId = interaction.user.id;
-        const member = await interaction.guild.members.fetch(userId);
-        const userNickname = member.nickname || member.user.displayName;
 
         if (interaction.customId === 'btn_join') {
-            // [개선] 원자적 업데이트: 유저가 없을 때만 push 하도록 쿼리 조건 추가
-            const result = await eventCollection.updateOne(
-                { _id: eventId, "participants.id": { $ne: userId } }, 
-                { $push: { participants: { id: userId, nickname: userNickname } } }
-            );
-
-            if (result.matchedCount === 0) {
-                // 이미 참여했거나 이벤트가 사라진 경우
-                const checkExists = await eventCollection.findOne({ _id: eventId });
-                if (!checkExists) return interaction.reply({ content: '존재하지 않거나 종료된 이벤트입니다.', flags: [MessageFlags.Ephemeral] });
-                return interaction.reply({ content: '이미 이 이벤트에 참여하셨습니다.', flags: [MessageFlags.Ephemeral] });
+            await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+            try {
+                const activeEvent = await eventCollection.findOne({ _id: eventId }, { projection: { _id: 1 } });
+                if (!activeEvent) return interaction.editReply({ content: '존재하지 않거나 종료된 이벤트입니다.' });
+                try {
+                    await participantCollection.insertOne({ eventId, userId, nickname: interaction.member?.nickname || interaction.user.globalName || interaction.user.username, joinedAt: new Date() });
+                } catch (err) {
+                    if (err.code === 11000) return interaction.editReply({ content: '이미 이 이벤트에 참여하셨습니다.' });
+                    throw err;
+                }
+                scheduleCountRefresh(interaction.message, eventId);
+                return interaction.editReply({ content: '이벤트 참여가 완료되었습니다.' });
+            } catch (err) {
+                console.error(`[GIVEAWAY] 참여 처리 실패 (${eventId}/${userId}):`, err);
+                return interaction.editReply({ content: '참여 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.' });
             }
-
-            const updatedData = await eventCollection.findOne({ _id: eventId });
-            await updateEventEmbed(interaction.message, updatedData);
-            return interaction.reply({ content: `이벤트 참여가 완료되었습니다.`, flags: [MessageFlags.Ephemeral] });
         }
 
         if (interaction.customId === 'btn_cancel') {
-            // [개선] 원자적 업데이트: 유저가 있을 때만 pull 하도록 쿼리 조건 추가
-            const result = await eventCollection.updateOne(
-                { _id: eventId, "participants.id": userId },
-                { $pull: { participants: { id: userId } } }
-            );
-
-            if (result.matchedCount === 0) {
-                return interaction.reply({ content: '참여 중인 상태가 아닙니다.', flags: [MessageFlags.Ephemeral] });
+            await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+            try {
+                const result = await participantCollection.deleteOne({ eventId, userId });
+                if (!result.deletedCount) return interaction.editReply({ content: '참여 중인 상태가 아닙니다.' });
+                scheduleCountRefresh(interaction.message, eventId);
+                return interaction.editReply({ content: '이벤트 참여를 취소했습니다.' });
+            } catch (err) {
+                console.error(`[GIVEAWAY] 참여 취소 실패 (${eventId}/${userId}):`, err);
+                return interaction.editReply({ content: '취소 처리 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.' });
             }
-
-            const updatedData = await eventCollection.findOne({ _id: eventId });
-            await updateEventEmbed(interaction.message, updatedData);
-            return interaction.reply({ content: '이벤트 참여를 취소했습니다.', flags: [MessageFlags.Ephemeral] });
         }
+
+        if (interaction.customId !== 'btn_draw' && !interaction.deferred && !interaction.replied) await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        const eventData = await eventCollection.findOne({ _id: eventId });
+        if (!eventData) return interaction.deferred ? interaction.editReply({ content: '존재하지 않거나 종료된 이벤트입니다.' }) : interaction.reply({ content: '존재하지 않거나 종료된 이벤트입니다.', flags: [MessageFlags.Ephemeral] });
 
         if (interaction.customId === 'btn_draw') {
             if (eventData.creatorId !== userId) {
                 return interaction.reply({ content: '이 버튼은 이벤트를 주최한 관리자만 누를 수 있습니다.', flags: [MessageFlags.Ephemeral] });
             }
-            if (eventData.participants.length === 0) {
+            if ((await participantCollection.countDocuments({ eventId })) === 0) {
                 return interaction.reply({ content: '참여자가 없어 추첨을 진행할 수 없습니다.', flags: [MessageFlags.Ephemeral] });
             }
 
@@ -374,13 +409,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
     // [D] 추첨 처리 및 DM 발송 + 💾 영구 히스토리 백업 기능 추가
     if (interaction.isModalSubmit() && interaction.customId.startsWith('draw_modal:')) {
         const eventId = interaction.customId.split(':')[1];
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
         const eventData = await eventCollection.findOne({ _id: eventId });
 
         if (!eventData) {
-            return interaction.reply({ content: '이벤트를 찾을 수 없습니다.', flags: [MessageFlags.Ephemeral] });
+            return interaction.editReply({ content: '이벤트를 찾을 수 없습니다.' });
         }
 
-        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        if (eventData.creatorId !== interaction.user.id) {
+            return interaction.editReply({ content: '이 추첨은 이벤트 주최자만 진행할 수 있습니다.' });
+        }
 
         const countText = interaction.fields.getTextInputValue('draw_count');
         const drawCount = parseInt(countText.trim(), 10);
@@ -395,17 +433,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (itemCodes.length !== drawCount) {
             return interaction.editReply({ content: `수량이 일치하지 않습니다.\n(입력한 추첨 인원: ${drawCount}명 / 입력된 상품 코드 개수: ${itemCodes.length}개)` });
         }
-        if (eventData.participants.length < drawCount) {
-            return interaction.editReply({ content: `참여자 수(${eventData.participants.length}명)가 뽑을 인원수(${drawCount}명)보다 적습니다.` });
+        const participantCount = await participantCollection.countDocuments({ eventId });
+        if (participantCount < drawCount) {
+            return interaction.editReply({ content: `참여자 수(${participantCount}명)가 뽑을 인원수(${drawCount}명)보다 적습니다.` });
         }
 
-        const participantArray = [...eventData.participants];
-        for (let i = participantArray.length - 1; i > 0; i--) {
-            const j = Math.floor(Math.random() * (i + 1));
-            [participantArray[i], participantArray[j]] = [participantArray[j], participantArray[i]];
-        }
-
-        const winners = participantArray.slice(0, drawCount);
+        const winners = await participantCollection.aggregate([
+            { $match: { eventId } },
+            { $sample: { size: drawCount } },
+            { $project: { _id: 0, id: '$userId', nickname: 1 } }
+        ]).toArray();
         const successReport = [];
         const failReport = [];
         const dbHistoryRecords = []; // DB 백업용 배열 생성
@@ -460,6 +497,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
 
         await eventCollection.deleteOne({ _id: eventId });
+        await participantCollection.deleteMany({ eventId });
         await interaction.channel.send({ embeds: [resultEmbed] });
         
         let reportContent = `### 봇 DM 전송 최종 결과 리포트\n• 총 추첨 인원: ${drawCount}명\n• 발송 성공: ${successReport.length}명 / 발송 실패: ${failReport.length}명\n\n`;
@@ -581,7 +619,7 @@ client.on(Events.MessageCreate, async (message) => {
 });
 
 async function updateEventEmbed(message, eventData) {
-    const participantCount = eventData ? eventData.participants.length : 0;
+    const participantCount = eventData ? (eventData.participantCount || 0) : 0;
     const updatedEmbed = EmbedBuilder.from(message.embeds[0])
         .setFields({ name: '참여 현황', value: `현재 참여자 수: **${participantCount}명**` });
     await message.edit({ embeds: [updatedEmbed] });
