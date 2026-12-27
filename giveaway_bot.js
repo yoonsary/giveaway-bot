@@ -651,8 +651,8 @@ async function postTournamentScores(message, attachment) {
         const image = renderScoreTableImage(pageTeams);
         const embed = new EmbedBuilder()
             .setColor('#5865F2')
-            .setTitle('Tournament Team Scores | Round ' + round + ' / 4')
-            .setDescription('Cumulative scores through this round.' + (pageCount > 1 ? ' Page ' + page + ' of ' + pageCount + '.' : ''))
+            .setTitle('점수표 | Round ' + round + ' / 4')
+            .setDescription('라운드 누적 점수' + (pageCount > 1 ? ' Page ' + page + ' of ' + pageCount + '.' : ''))
             .setImage('attachment://' + fileName)
             .setTimestamp();
         await message.channel.send({
@@ -666,7 +666,7 @@ async function postTournamentScores(message, attachment) {
     } else {
         await guildSettingsCollection.updateOne({ guildId }, { $set: { scoreCsvMatch: nextMatch } });
     }
-    await message.delete().catch(err => console.error('[SCORE CSV] Could not delete uploaded CSV:', err));
+    await message.delete().catch(err => console.error('[SCORE CSV] CSV를 삭제할 수 없습니다:', err));
 }
 
 async function enqueueScoreCsv(message, attachment) {
