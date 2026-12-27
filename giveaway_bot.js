@@ -517,21 +517,47 @@ async function postTournamentScores(message, attachment) {
     const teams = combineTournamentScores(previousTeams, currentTeams, round);
     const nextMatch = { round, teams };
 
+    const center = (value, width) => {
+        const text = String(value);
+        const clipped = text.length > width ? text.slice(0, width - 1) + '…' : text;
+        const left = Math.floor((width - clipped.length) / 2);
+        return ' '.repeat(left) + clipped + ' '.repeat(width - clipped.length - left);
+    };
+    const codeFence = String.fromCharCode(96).repeat(3);
+
     for (let offset = 0; offset < teams.length; offset += 25) {
-        const fields = teams.slice(offset, offset + 25).map(team => ({
-            name: ('#' + team.rank + ' · ' + team.teamName).slice(0, 256),
-            value: 'KS: **' + formatScore(team.killScore) + '** (+' + formatScore(team.roundKillScore) + ')\n' +
-                'TS: **' + formatScore(team.totalScore) + '** (+' + formatScore(team.roundTotalScore) + ')',
-            inline: true
-        }));
+        const pageTeams = teams.slice(offset, offset + 25);
+        const widths = {
+            rank: Math.max(4, ...pageTeams.map(team => String(team.rank).length)),
+            team: Math.min(20, Math.max(4, ...pageTeams.map(team => team.teamName.length))),
+            ks: Math.max(2, ...pageTeams.map(team => formatScore(team.killScore).length)),
+            ts: Math.max(2, ...pageTeams.map(team => formatScore(team.totalScore).length))
+        };
+        const line = values => [
+            center(values[0], widths.rank),
+            center(values[1], widths.team),
+            center(values[2], widths.ks),
+            center(values[3], widths.ts)
+        ].join(' | ');
+        const separator = [widths.rank, widths.team, widths.ks, widths.ts]
+            .map(width => '-'.repeat(width)).join('-+-');
+        const table = [
+            line(['RANK', 'TEAM', 'KS', 'TS']),
+            separator,
+            ...pageTeams.map(team => line([
+                String(team.rank),
+                team.teamName,
+                formatScore(team.killScore),
+                formatScore(team.totalScore)
+            ]))
+        ].join('\n');
         const page = Math.floor(offset / 25) + 1;
         const pageCount = Math.ceil(teams.length / 25);
         const embed = new EmbedBuilder()
             .setColor('#5865F2')
-            .setTitle('Tournament Team Scores · Round ' + round + ' / 4')
-            .setDescription('Cumulative scores; values in parentheses are points earned this round. KS = tournament kill score · TS = tournament total score.')
-            .addFields(fields)
-            .setFooter({ text: pageCount > 1 ? 'Page ' + page + ' of ' + pageCount + ' · ' + teams.length + ' teams' : teams.length + ' teams' })
+            .setTitle('Tournament Team Scores | Round ' + round + ' / 4')
+            .setDescription('Cumulative scores through this round.\n\n' + codeFence + '\n' + table + '\n' + codeFence)
+            .setFooter({ text: pageCount > 1 ? 'Page ' + page + ' of ' + pageCount + ' | ' + teams.length + ' teams' : teams.length + ' teams' })
             .setTimestamp();
         await message.channel.send({ embeds: [embed] });
     }
