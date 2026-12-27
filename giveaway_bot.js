@@ -14,7 +14,8 @@ const {
     TextInputBuilder,
     TextInputStyle,
     MessageFlags,
-    PermissionFlagsBits
+    PermissionFlagsBits,
+    ChannelType
 } = require('discord.js');
 const { MongoClient } = require('mongodb');
 const path = require('node:path');
@@ -147,7 +148,16 @@ const SCORE_ADJUST_COMMAND = new SlashCommandBuilder()
     .addStringOption(option => option.setName('팀이름').setDescription('점수를 조정할 팀 이름').setRequired(true))
     .addStringOption(option => option.setName('방향').setDescription('점수를 증가 또는 감소').setRequired(true)
         .addChoices({ name: '증가', value: 'increase' }, { name: '감소', value: 'decrease' }))
-    .addNumberOption(option => option.setName('점수').setDescription('조정할 TS 점수').setMinValue(0.01).setRequired(true));
+    .addNumberOption(option => option.setName('점수').setDescription('조정할 TS 점수').setMinValue(0.01).setRequired(true))
+    .addChannelOption(option => option.setName('채널').setDescription('점수를 조정할 결과 채널 (비우면 현재 채널)')
+        .addChannelTypes(
+            ChannelType.GuildText,
+            ChannelType.GuildAnnouncement,
+            ChannelType.PublicThread,
+            ChannelType.PrivateThread,
+            ChannelType.AnnouncementThread
+        )
+        .setRequired(false));
 
 const MATCH_COMMAND = new SlashCommandBuilder()
     .setName('경기')
@@ -189,56 +199,62 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return interaction.reply({ content: '경기 시작/종료는 서버 관리자만 사용할 수 있습니다.', flags: [MessageFlags.Ephemeral] });
         }
         const subcommand = interaction.options.getSubcommand();
+        const channelId = interaction.channelId;
         await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
         try {
-            const result = await enqueueGuildScoreTask(interaction.guildId, async () => {
+            const result = await enqueueScoreTask(scoreQueueKey(interaction.guildId, channelId), async () => {
                 const setting = await guildSettingsCollection.findOne({ guildId: interaction.guildId });
-                const currentMatch = setting?.scoreCsvMatch;
+                const entry = getScoreChannelEntry(setting, channelId);
+                const currentMatch = entry?.match;
                 const hasActiveMatch = Boolean(
                     currentMatch?.active || (Number.isInteger(currentMatch?.round) && currentMatch.round >= 1)
                 );
+                const legacyCleanup = buildLegacyCleanup(setting, channelId);
 
                 if (subcommand === '시작') {
+                    if (!entry?.enabled) {
+                        throw new Error(`이 채널(<#${channelId}>)은 결과 채널로 설정되어 있지 않습니다. 먼저 /score-csv set을 실행해주세요.`);
+                    }
                     if (hasActiveMatch) {
                         const roundText = Number.isInteger(currentMatch?.round) && currentMatch.round >= 1
                             ? `현재 Round ${currentMatch.round} 진행 중입니다.`
                             : '현재 CSV 업로드 대기 중인 경기가 있습니다.';
-                        throw new Error(`이미 진행 중인 경기가 있습니다. (${roundText}) 먼저 /경기 종료를 실행해주세요.`);
+                        throw new Error(`이 채널(<#${channelId}>)에 이미 진행 중인 경기가 있습니다. (${roundText}) 먼저 /경기 종료를 실행해주세요.`);
                     }
-                    await guildSettingsCollection.updateOne(
-                        { guildId: interaction.guildId },
-                        {
-                            $set: {
-                                scoreCsvMatch: {
-                                    active: true,
-                                    round: 0,
-                                    teams: [],
-                                    startedAt: new Date(),
-                                    updatedAt: new Date()
-                                }
+                    const updateDoc = {
+                        $set: {
+                            [`scoreCsvChannels.${channelId}.enabled`]: true,
+                            [`scoreCsvChannels.${channelId}.match`]: {
+                                active: true,
+                                round: 0,
+                                teams: [],
+                                startedAt: new Date(),
+                                updatedAt: new Date()
                             }
-                        },
-                        { upsert: true }
-                    );
+                        }
+                    };
+                    if (legacyCleanup) updateDoc.$unset = legacyCleanup;
+                    await guildSettingsCollection.updateOne({ guildId: interaction.guildId }, updateDoc, { upsert: true });
                     return {
-                        message: setting?.scoreCsvChannelId
-                            ? `✅ 새 경기를 시작했습니다. 이제 <#${setting.scoreCsvChannelId}>에 CSV를 올리면 Round 1부터 누적됩니다.`
-                            : '✅ 새 경기를 시작했습니다. CSV를 올리기 전에 /score-csv set으로 점수표 채널을 먼저 설정해주세요.'
+                        message: `✅ <#${channelId}> 채널에서 새 경기를 시작했습니다. 이제 이 채널에 CSV를 올리면 Round 1부터 누적됩니다.`
                     };
                 }
 
                 if (!hasActiveMatch) {
-                    throw new Error('현재 진행 중인 경기가 없습니다.');
+                    throw new Error(`이 채널(<#${channelId}>)에 진행 중인 경기가 없습니다.`);
                 }
-                await guildSettingsCollection.updateOne(
-                    { guildId: interaction.guildId },
-                    { $unset: { scoreCsvMatch: '' } }
-                );
+                const updateDoc = legacyCleanup
+                    ? {
+                        $set: { [`scoreCsvChannels.${channelId}.enabled`]: true },
+                        $unset: legacyCleanup
+                    }
+                    : { $unset: { [`scoreCsvChannels.${channelId}.match`]: '' } };
+                await guildSettingsCollection.updateOne({ guildId: interaction.guildId }, updateDoc);
                 const endedRound = Number.isInteger(currentMatch?.round) ? currentMatch.round : 0;
                 return {
                     message: endedRound >= 1
-                        ? `✅ 경기를 종료했습니다. (총 ${endedRound}라운드 진행) 다음 /경기 시작 또는 CSV 업로드부터 Round 1로 새로 시작됩니다.`
-                        : '✅ 경기를 종료했습니다. (업로드된 라운드 없음) 다음 /경기 시작 또는 CSV 업로드부터 Round 1로 새로 시작됩니다.'
+                        ? `✅ <#${channelId}> 채널의 경기를 종료했습니다. (총 ${endedRound}라운드 진행) 다음 /경기 시작 또는 CSV 업로드부터 Round 1로 새로 시작됩니다.`
+                        : `✅ <#${channelId}> 채널의 경기를 종료했습니다. (업로드된 라운드 없음) 다음 /경기 시작 또는 CSV 업로드부터 Round 1로 새로 시작됩니다.`
                 };
             });
             return interaction.editReply(result.message);
@@ -255,15 +271,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const teamName = interaction.options.getString('팀이름', true);
         const direction = interaction.options.getString('방향', true);
         const points = interaction.options.getNumber('점수', true);
+        const targetChannel = interaction.options.getChannel('채널');
+        const targetChannelId = targetChannel?.id || interaction.channelId;
         await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
         try {
-            const result = await enqueueGuildScoreTask(interaction.guildId, () =>
-                adjustTournamentTotalScore(interaction.guildId, teamName, direction, points)
+            const result = await enqueueScoreTask(scoreQueueKey(interaction.guildId, targetChannelId), () =>
+                adjustTournamentTotalScore(interaction.guildId, targetChannelId, teamName, direction, points)
             );
             return interaction.editReply(
-                '✅ ' + result.teamName + ' 팀 TS를 ' + (direction === 'increase' ? '+' : '-') +
-                formatScore(result.amount) + ' 조정했습니다. 현재 Round ' + result.round +
-                ' 점수표도 ' + result.channelMention + '에 다시 올렸습니다.'
+                '✅ ' + result.channelMention + ' 채널의 ' + result.teamName + ' 팀 TS를 ' +
+                (direction === 'increase' ? '+' : '-') + formatScore(result.amount) +
+                ' 조정했습니다. 현재 Round ' + result.round + ' 점수표도 다시 올렸습니다.'
             );
         } catch (err) {
             console.error('[SCORE ADJUST] 점수 조정 실패:', err);
@@ -275,19 +293,47 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
             return interaction.reply({ content: '이 명령어는 서버 관리자만 사용 가능합니다', flags: [MessageFlags.Ephemeral] });
         }
+        const channelId = interaction.channelId;
         if (interaction.options.getSubcommand() === 'set') {
-            await guildSettingsCollection.updateOne(
-                { guildId: interaction.guildId },
-                { $set: { scoreCsvChannelId: interaction.channelId } },
-                { upsert: true }
+            await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+            const setting = await enqueueScoreTask(scoreQueueKey(interaction.guildId, channelId), async () => {
+                const currentSetting = await guildSettingsCollection.findOne({ guildId: interaction.guildId });
+                const entry = getScoreChannelEntry(currentSetting, channelId);
+                const setFields = { [`scoreCsvChannels.${channelId}.enabled`]: true };
+                const legacyCleanup = buildLegacyCleanup(currentSetting, channelId);
+                if (legacyCleanup && entry?.match) {
+                    setFields[`scoreCsvChannels.${channelId}.match`] = entry.match;
+                }
+                const updateDoc = { $set: setFields };
+                if (legacyCleanup) updateDoc.$unset = legacyCleanup;
+                await guildSettingsCollection.updateOne({ guildId: interaction.guildId }, updateDoc, { upsert: true });
+                return guildSettingsCollection.findOne({ guildId: interaction.guildId });
+            });
+            const enabledCount = getEnabledScoreChannelIds(setting).length;
+            return interaction.editReply(
+                'CSV 업로드 기능이 <#' + channelId + '> 채널에서 활성화되었습니다 (현재 활성 결과 채널: ' + enabledCount + '개)'
             );
-            return interaction.reply({ content: 'CSV 업로드 기능이 <#' + interaction.channelId + '> 채널에서 활성화되었습니다', flags: [MessageFlags.Ephemeral] });
         }
-        await guildSettingsCollection.updateOne(
-            { guildId: interaction.guildId },
-            { $unset: { scoreCsvChannelId: '' } }
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        const result = await enqueueScoreTask(scoreQueueKey(interaction.guildId, channelId), async () => {
+            const currentSetting = await guildSettingsCollection.findOne({ guildId: interaction.guildId });
+            const entry = getScoreChannelEntry(currentSetting, channelId);
+            if (!entry?.enabled) {
+                return { wasEnabled: false };
+            }
+            const unsetFields = { [`scoreCsvChannels.${channelId}`]: '' };
+            const legacyCleanup = buildLegacyCleanup(currentSetting, channelId);
+            if (legacyCleanup) Object.assign(unsetFields, legacyCleanup);
+            await guildSettingsCollection.updateOne({ guildId: interaction.guildId }, { $unset: unsetFields });
+            const updatedSetting = await guildSettingsCollection.findOne({ guildId: interaction.guildId });
+            return { wasEnabled: true, remainingCount: getEnabledScoreChannelIds(updatedSetting).length };
+        });
+        if (!result.wasEnabled) {
+            return interaction.editReply('<#' + channelId + '> 채널에는 CSV 업로드 기능이 활성화되어 있지 않습니다');
+        }
+        return interaction.editReply(
+            'CSV 업로드 기능이 <#' + channelId + '> 채널에서 비활성화되었습니다 (남은 활성 결과 채널: ' + result.remainingCount + '개)'
         );
-        return interaction.reply({ content: 'CSV 업로드 기능이 이 서버에서 비활성화되었습니다', flags: [MessageFlags.Ephemeral] });
     }
 
     if (interaction.isChatInputCommand() && interaction.commandName === '이벤트') {
@@ -736,15 +782,54 @@ function rankTeamsByTotalScore(teams) {
     });
 }
 
-async function adjustTournamentTotalScore(guildId, requestedTeamName, direction, requestedPoints) {
+function scoreQueueKey(guildId, channelId) {
+    return guildId + ':' + channelId;
+}
+
+function getScoreChannelEntry(setting, channelId) {
+    const channels = setting?.scoreCsvChannels;
+    if (channels && Object.hasOwn(channels, channelId)) {
+        const entry = channels[channelId];
+        return entry ? { ...entry, enabled: Boolean(entry.enabled), isLegacy: false } : null;
+    }
+    if (setting?.scoreCsvChannelId === channelId) {
+        return { enabled: true, match: setting.scoreCsvMatch, isLegacy: true };
+    }
+    return null;
+}
+
+function getEnabledScoreChannelIds(setting) {
+    const ids = new Set();
+    const channels = setting?.scoreCsvChannels;
+    if (channels && typeof channels === 'object') {
+        for (const [channelId, entry] of Object.entries(channels)) {
+            if (entry?.enabled) ids.add(channelId);
+        }
+    }
+    if (setting?.scoreCsvChannelId && !(channels && Object.hasOwn(channels, setting.scoreCsvChannelId))) {
+        ids.add(setting.scoreCsvChannelId);
+    }
+    return [...ids];
+}
+
+function buildLegacyCleanup(setting, channelId) {
+    if (setting?.scoreCsvChannelId !== channelId) return null;
+    return { scoreCsvChannelId: '', scoreCsvMatch: '' };
+}
+
+async function adjustTournamentTotalScore(guildId, channelId, requestedTeamName, direction, requestedPoints) {
     if (!Number.isFinite(requestedPoints) || requestedPoints <= 0) throw new Error('조정 점수는 0보다 커야 합니다.');
     const amount = Number(requestedPoints.toFixed(2));
     if (Math.abs(amount - requestedPoints) > 0.000000001) throw new Error('조정 점수는 소수점 둘째 자리까지 입력할 수 있습니다.');
 
     const setting = await guildSettingsCollection.findOne({ guildId });
-    const match = setting?.scoreCsvMatch;
+    const entry = getScoreChannelEntry(setting, channelId);
+    if (!entry?.enabled) {
+        throw new Error('이 채널(<#' + channelId + '>)은 점수표 채널로 설정되어 있지 않습니다. /score-csv set으로 먼저 설정해주세요.');
+    }
+    const match = entry.match;
     if (!match || !Array.isArray(match.teams) || !Number.isInteger(match.round) || match.round < 1) {
-        throw new Error('조정할 라운드 결과가 없습니다. Round 1 이상의 CSV 결과를 먼저 올려주세요.');
+        throw new Error('이 채널(<#' + channelId + '>)에 조정할 라운드 결과가 없습니다. Round 1 이상의 CSV 결과를 먼저 올려주세요.');
     }
     const teamIndex = match.teams.findIndex(team => normalizeTeamName(team.teamName) === normalizeTeamName(requestedTeamName));
     if (teamIndex < 0) throw new Error('현재 경기에서 팀 이름을 찾지 못했습니다: ' + requestedTeamName);
@@ -753,17 +838,34 @@ async function adjustTournamentTotalScore(guildId, requestedTeamName, direction,
     const signedAmount = direction === 'increase' ? amount : -amount;
     const adjustedScore = Number((team.totalScore + signedAmount).toFixed(2));
     if (adjustedScore < 0) throw new Error('TS는 0점 아래로 낮출 수 없습니다.');
-    const rankedTeams = rankTeamsByTotalScore(match.teams.map((entry, index) =>
-        index === teamIndex ? { ...entry, totalScore: adjustedScore } : { ...entry }
+    const rankedTeams = rankTeamsByTotalScore(match.teams.map((entryItem, index) =>
+        index === teamIndex ? { ...entryItem, totalScore: adjustedScore } : { ...entryItem }
     ));
 
-    if (!setting.scoreCsvChannelId) throw new Error('점수표 채널이 설정되어 있지 않습니다. /score-csv set으로 채널을 설정해주세요.');
-    const scoreChannel = await client.channels.fetch(setting.scoreCsvChannelId).catch(() => null);
+    const scoreChannel = await client.channels.fetch(channelId).catch(() => null);
     if (!scoreChannel?.isTextBased()) throw new Error('점수표 채널을 찾을 수 없습니다. /score-csv set으로 채널을 다시 설정해주세요.');
-    const update = await guildSettingsCollection.updateOne(
-        { guildId, 'scoreCsvMatch.round': match.round },
-        { $set: { 'scoreCsvMatch.teams': rankedTeams, 'scoreCsvMatch.updatedAt': new Date() } }
-    );
+
+    const now = new Date();
+    const update = entry.isLegacy
+        ? await guildSettingsCollection.updateOne(
+            { guildId, scoreCsvChannelId: channelId, 'scoreCsvMatch.round': match.round },
+            {
+                $set: {
+                    [`scoreCsvChannels.${channelId}.enabled`]: true,
+                    [`scoreCsvChannels.${channelId}.match`]: { ...match, teams: rankedTeams, updatedAt: now }
+                },
+                $unset: { scoreCsvChannelId: '', scoreCsvMatch: '' }
+            }
+        )
+        : await guildSettingsCollection.updateOne(
+            { guildId, [`scoreCsvChannels.${channelId}.match.round`]: match.round },
+            {
+                $set: {
+                    [`scoreCsvChannels.${channelId}.match.teams`]: rankedTeams,
+                    [`scoreCsvChannels.${channelId}.match.updatedAt`]: now
+                }
+            }
+        );
     if (!update.matchedCount) throw new Error('경기 라운드가 변경되었습니다. 다시 시도해주세요.');
 
     try {
@@ -776,7 +878,7 @@ async function adjustTournamentTotalScore(guildId, requestedTeamName, direction,
     } catch (err) {
         throw new Error('TS 점수는 반영됐지만 새 점수표 이미지 전송에 실패했습니다: ' + err.message);
     }
-    return { teamName: team.teamName, amount, round: match.round, channelMention: '<#' + setting.scoreCsvChannelId + '>' };
+    return { teamName: team.teamName, amount, round: match.round, channelMention: '<#' + channelId + '>' };
 }
 
 function formatScore(score) {
@@ -824,10 +926,12 @@ async function postTournamentScores(message, attachment) {
     if (bytes.byteLength > maxBytes) throw new Error('CSV file must be 5 MB or smaller.');
     const currentTeams = parseTournamentTeams(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     const guildId = message.guild.id;
+    const channelId = message.channel.id;
     const setting = await guildSettingsCollection.findOne({ guildId });
-    if (!setting || setting.scoreCsvChannelId !== message.channel.id) throw new Error('Score CSV processing is no longer enabled in this channel.');
+    const entry = getScoreChannelEntry(setting, channelId);
+    if (!entry?.enabled) throw new Error('Score CSV processing is no longer enabled in this channel.');
 
-    const previousMatch = setting.scoreCsvMatch;
+    const previousMatch = entry.match;
     const round = Number.isInteger(previousMatch?.round) && previousMatch.round >= 1 ? previousMatch.round + 1 : 1;
     const previousTeams = round === 1 ? [] : (previousMatch?.teams || []);
     const teams = combineTournamentScores(previousTeams, currentTeams, round);
@@ -841,23 +945,31 @@ async function postTournamentScores(message, attachment) {
 
     await sendScoreTableImages(message.channel, teams, round, '라운드 누적 점수');
 
-    await guildSettingsCollection.updateOne({ guildId }, { $set: { scoreCsvMatch: nextMatch } });
+    const updateDoc = {
+        $set: {
+            [`scoreCsvChannels.${channelId}.enabled`]: true,
+            [`scoreCsvChannels.${channelId}.match`]: nextMatch
+        }
+    };
+    const legacyCleanup = buildLegacyCleanup(setting, channelId);
+    if (legacyCleanup) updateDoc.$unset = legacyCleanup;
+    await guildSettingsCollection.updateOne({ guildId }, updateDoc);
     await message.delete().catch(err => console.error('[SCORE CSV] CSV를 삭제할 수 없습니다:', err));
 }
 
-async function enqueueGuildScoreTask(guildId, operation) {
-    const previous = scoreCsvQueues.get(guildId) || Promise.resolve();
+async function enqueueScoreTask(queueKey, operation) {
+    const previous = scoreCsvQueues.get(queueKey) || Promise.resolve();
     const task = previous.catch(() => {}).then(operation);
-    scoreCsvQueues.set(guildId, task);
+    scoreCsvQueues.set(queueKey, task);
     try {
         return await task;
     } finally {
-        if (scoreCsvQueues.get(guildId) === task) scoreCsvQueues.delete(guildId);
+        if (scoreCsvQueues.get(queueKey) === task) scoreCsvQueues.delete(queueKey);
     }
 }
 
 async function enqueueScoreCsv(message, attachment) {
-    return enqueueGuildScoreTask(message.guild.id, () => postTournamentScores(message, attachment));
+    return enqueueScoreTask(scoreQueueKey(message.guild.id, message.channel.id), () => postTournamentScores(message, attachment));
 }
 
 client.on(Events.MessageCreate, async (message) => {
@@ -867,7 +979,7 @@ client.on(Events.MessageCreate, async (message) => {
 
         if (message.attachments.size > 0) {
             const scoreSetting = await guildSettingsCollection.findOne({ guildId: message.guild.id });
-            if (scoreSetting?.scoreCsvChannelId === message.channel.id) {
+            if (getScoreChannelEntry(scoreSetting, message.channel.id)?.enabled) {
                 const csvAttachment = message.attachments.find(file => file.name?.toLowerCase().endsWith('.csv'));
                 if (csvAttachment) {
                     try {
