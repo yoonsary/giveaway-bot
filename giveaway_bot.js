@@ -140,9 +140,18 @@ const SCORE_CSV_COMMAND = new SlashCommandBuilder()
         .setDescription('이 채널에 CSV 파일 업로드 기능을 비활성합니다'));
 
 
+const SCORE_ADJUST_COMMAND = new SlashCommandBuilder()
+    .setName('점수조정')
+    .setDescription('현재 경기 팀의 누적 TS 점수를 조정합니다.')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addStringOption(option => option.setName('팀이름').setDescription('점수를 조정할 팀 이름').setRequired(true))
+    .addStringOption(option => option.setName('방향').setDescription('점수를 증가 또는 감소').setRequired(true)
+        .addChoices({ name: '증가', value: 'increase' }, { name: '감소', value: 'decrease' }))
+    .addNumberOption(option => option.setName('점수').setDescription('조정할 TS 점수').setMinValue(0.01).setRequired(true));
+
 client.once(Events.ClientReady, async () => {
     console.log(`✅ 봇 로그인 완료: ${client.user.tag}`);
-    await client.application.commands.set([EVENT_COMMAND, SCORE_CSV_COMMAND.toJSON()]);
+    await client.application.commands.set([EVENT_COMMAND, SCORE_CSV_COMMAND.toJSON(), SCORE_ADJUST_COMMAND.toJSON()]);
     await connectToDatabase(); 
 
 
@@ -154,6 +163,29 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return interaction.reply({ content: '❌ 이 명령어는 디스코드 서버 내 채널에서만 사용할 수 있습니다.', flags: [MessageFlags.Ephemeral] });
         }
         return;
+    }
+
+    if (interaction.isChatInputCommand() && interaction.commandName === '점수조정') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: '점수 조정은 서버 관리자만 사용할 수 있습니다.', flags: [MessageFlags.Ephemeral] });
+        }
+        const teamName = interaction.options.getString('팀이름', true);
+        const direction = interaction.options.getString('방향', true);
+        const points = interaction.options.getNumber('점수', true);
+        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
+        try {
+            const result = await enqueueGuildScoreTask(interaction.guildId, () =>
+                adjustTournamentTotalScore(interaction.guildId, teamName, direction, points)
+            );
+            return interaction.editReply(
+                '✅ ' + result.teamName + ' 팀 TS를 ' + (direction === 'increase' ? '+' : '-') +
+                formatScore(result.amount) + ' 조정했습니다. 현재 Round ' + result.round +
+                ' / 4 점수표도 ' + result.channelMention + '에 다시 올렸습니다.'
+            );
+        } catch (err) {
+            console.error('[SCORE ADJUST] 점수 조정 실패:', err);
+            return interaction.editReply('점수 조정 실패: ' + err.message);
+        }
     }
 
     if (interaction.isChatInputCommand() && interaction.commandName === 'score-csv') {
@@ -588,6 +620,82 @@ function renderScoreTableImage(teams) {
     return canvas.toBuffer('image/png');
 }
 
+async function sendScoreTableImages(channel, teams, round, description) {
+    const teamsPerImage = 20;
+    const pageCount = Math.ceil(teams.length / teamsPerImage);
+    for (let offset = 0; offset < teams.length; offset += teamsPerImage) {
+        const page = Math.floor(offset / teamsPerImage) + 1;
+        const pageTeams = teams.slice(offset, offset + teamsPerImage);
+        const fileName = 'tournament-scores-round-' + round + '-page-' + page + '.png';
+        const image = renderScoreTableImage(pageTeams);
+        const embed = new EmbedBuilder()
+            .setColor('#5865F2')
+            .setTitle('점수표 | Round ' + round + ' / 4')
+            .setDescription(description + (pageCount > 1 ? ' Page ' + page + ' of ' + pageCount + '.' : ''))
+            .setImage('attachment://' + fileName)
+            .setTimestamp();
+        await channel.send({ embeds: [embed], files: [new AttachmentBuilder(image, { name: fileName })] });
+    }
+}
+
+function normalizeTeamName(name) {
+    return String(name).normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+}
+
+function rankTeamsByTotalScore(teams) {
+    const sorted = teams.slice().sort((a, b) => b.totalScore - a.totalScore || a.teamName.localeCompare(b.teamName));
+    let currentRank = 0;
+    let previousScore;
+    return sorted.map((team, index) => {
+        if (team.totalScore !== previousScore) currentRank = index + 1;
+        previousScore = team.totalScore;
+        return { ...team, rank: currentRank };
+    });
+}
+
+async function adjustTournamentTotalScore(guildId, requestedTeamName, direction, requestedPoints) {
+    if (!Number.isFinite(requestedPoints) || requestedPoints <= 0) throw new Error('조정 점수는 0보다 커야 합니다.');
+    const amount = Number(requestedPoints.toFixed(2));
+    if (Math.abs(amount - requestedPoints) > 0.000000001) throw new Error('조정 점수는 소수점 둘째 자리까지 입력할 수 있습니다.');
+
+    const setting = await guildSettingsCollection.findOne({ guildId });
+    const match = setting?.scoreCsvMatch;
+    if (!match || !Array.isArray(match.teams) || !Number.isInteger(match.round) || match.round < 1 || match.round > 4) {
+        throw new Error('진행 중인 경기가 없습니다. Round 1 이상의 CSV 결과를 먼저 올려주세요.');
+    }
+    const teamIndex = match.teams.findIndex(team => normalizeTeamName(team.teamName) === normalizeTeamName(requestedTeamName));
+    if (teamIndex < 0) throw new Error('현재 경기에서 팀 이름을 찾지 못했습니다: ' + requestedTeamName);
+
+    const team = match.teams[teamIndex];
+    const signedAmount = direction === 'increase' ? amount : -amount;
+    const adjustedScore = Number((team.totalScore + signedAmount).toFixed(2));
+    if (adjustedScore < 0) throw new Error('TS는 0점 아래로 낮출 수 없습니다.');
+    const rankedTeams = rankTeamsByTotalScore(match.teams.map((entry, index) =>
+        index === teamIndex ? { ...entry, totalScore: adjustedScore } : { ...entry }
+    ));
+
+    if (!setting.scoreCsvChannelId) throw new Error('점수표 채널이 설정되어 있지 않습니다. /score-csv set으로 채널을 설정해주세요.');
+    const scoreChannel = await client.channels.fetch(setting.scoreCsvChannelId).catch(() => null);
+    if (!scoreChannel?.isTextBased()) throw new Error('점수표 채널을 찾을 수 없습니다. /score-csv set으로 채널을 다시 설정해주세요.');
+    const update = await guildSettingsCollection.updateOne(
+        { guildId, 'scoreCsvMatch.round': match.round },
+        { $set: { 'scoreCsvMatch.teams': rankedTeams } }
+    );
+    if (!update.matchedCount) throw new Error('경기 라운드가 변경되었습니다. 다시 시도해주세요.');
+
+    try {
+        await sendScoreTableImages(
+            scoreChannel,
+            rankedTeams,
+            match.round,
+            '라운드 누적 점수 · ' + team.teamName + ' TS ' + (signedAmount > 0 ? '+' : '') + formatScore(signedAmount) + ' 조정'
+        );
+    } catch (err) {
+        throw new Error('TS 점수는 반영됐지만 새 점수표 이미지 전송에 실패했습니다: ' + err.message);
+    }
+    return { teamName: team.teamName, amount, round: match.round, channelMention: '<#' + setting.scoreCsvChannelId + '>' };
+}
+
 function formatScore(score) {
     return Number(score.toFixed(2)).toLocaleString('en-US');
 }
@@ -642,24 +750,7 @@ async function postTournamentScores(message, attachment) {
     const teams = combineTournamentScores(previousTeams, currentTeams, round);
     const nextMatch = { round, teams };
 
-    const teamsPerImage = 20;
-    const pageCount = Math.ceil(teams.length / teamsPerImage);
-    for (let offset = 0; offset < teams.length; offset += teamsPerImage) {
-        const page = Math.floor(offset / teamsPerImage) + 1;
-        const pageTeams = teams.slice(offset, offset + teamsPerImage);
-        const fileName = 'tournament-scores-round-' + round + '-page-' + page + '.png';
-        const image = renderScoreTableImage(pageTeams);
-        const embed = new EmbedBuilder()
-            .setColor('#5865F2')
-            .setTitle('점수표 | Round ' + round + ' / 4')
-            .setDescription('라운드 누적 점수' + (pageCount > 1 ? ' Page ' + page + ' of ' + pageCount + '.' : ''))
-            .setImage('attachment://' + fileName)
-            .setTimestamp();
-        await message.channel.send({
-            embeds: [embed],
-            files: [new AttachmentBuilder(image, { name: fileName })]
-        });
-    }
+    await sendScoreTableImages(message.channel, teams, round, '라운드 누적 점수');
 
     if (round === 4) {
         await guildSettingsCollection.updateOne({ guildId }, { $unset: { scoreCsvMatch: '' } });
@@ -669,16 +760,19 @@ async function postTournamentScores(message, attachment) {
     await message.delete().catch(err => console.error('[SCORE CSV] CSV를 삭제할 수 없습니다:', err));
 }
 
-async function enqueueScoreCsv(message, attachment) {
-    const guildId = message.guild.id;
+async function enqueueGuildScoreTask(guildId, operation) {
     const previous = scoreCsvQueues.get(guildId) || Promise.resolve();
-    const task = previous.catch(() => {}).then(() => postTournamentScores(message, attachment));
+    const task = previous.catch(() => {}).then(operation);
     scoreCsvQueues.set(guildId, task);
     try {
-        await task;
+        return await task;
     } finally {
         if (scoreCsvQueues.get(guildId) === task) scoreCsvQueues.delete(guildId);
     }
+}
+
+async function enqueueScoreCsv(message, attachment) {
+    return enqueueGuildScoreTask(message.guild.id, () => postTournamentScores(message, attachment));
 }
 
 client.on(Events.MessageCreate, async (message) => {
