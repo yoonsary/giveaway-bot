@@ -122,10 +122,10 @@ const SCORE_CSV_COMMAND = new SlashCommandBuilder()
     .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
     .addSubcommand(subcommand => subcommand
         .setName('set')
-        .setDescription('Use this channel for tournament score CSV uploads'))
+        .setDescription('이 채널에 CSV 파일 업로드 기능을 활성화합니다'))
     .addSubcommand(subcommand => subcommand
         .setName('disable')
-        .setDescription('Disable tournament score CSV uploads in this server'));
+        .setDescription('이 채널에 CSV 파일 업로드 기능을 비활성합니다'));
 
 
 client.once(Events.ClientReady, async () => {
@@ -146,7 +146,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (interaction.isChatInputCommand() && interaction.commandName === 'score-csv') {
         if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
-            return interaction.reply({ content: 'Only server administrators can change this setting.', flags: [MessageFlags.Ephemeral] });
+            return interaction.reply({ content: '이 명령어는 서버 관리자만 사용 가능합니다', flags: [MessageFlags.Ephemeral] });
         }
         if (interaction.options.getSubcommand() === 'set') {
             await guildSettingsCollection.updateOne(
@@ -154,18 +154,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
                 { $set: { scoreCsvChannelId: interaction.channelId } },
                 { upsert: true }
             );
-            return interaction.reply({ content: 'Tournament score CSV uploads are enabled in <#' + interaction.channelId + '>. Upload a .csv file there to post the team standings.', flags: [MessageFlags.Ephemeral] });
+            return interaction.reply({ content: 'CSV 업로드 기능이 <#' + interaction.channelId + '> 채널에서 활성화되었습니다', flags: [MessageFlags.Ephemeral] });
         }
         await guildSettingsCollection.updateOne(
             { guildId: interaction.guildId },
             { $unset: { scoreCsvChannelId: '' } }
         );
-        return interaction.reply({ content: 'Tournament score CSV uploads are disabled for this server.', flags: [MessageFlags.Ephemeral] });
+        return interaction.reply({ content: 'CSV 업로드 기능이 이 서버에서 비활성화되었습니다', flags: [MessageFlags.Ephemeral] });
     }
 
     if (interaction.isChatInputCommand() && interaction.commandName === '이벤트') {
         if (!interaction.memberPermissions?.has('Administrator')) {
-            return interaction.reply({ content: '⚠️ 이 명령어는 서버 관리자만 사용할 수 있습니다.', flags: [MessageFlags.Ephemeral] });
+            return interaction.reply({ content: '이 명령어는 서버 관리자만 사용 가능합니다', flags: [MessageFlags.Ephemeral] });
         }
     }
 
@@ -517,22 +517,56 @@ async function postTournamentScores(message, attachment) {
     const teams = combineTournamentScores(previousTeams, currentTeams, round);
     const nextMatch = { round, teams };
 
-    const center = (value, width) => {
-        const text = String(value);
-        const clipped = text.length > width ? text.slice(0, width - 1) + '…' : text;
-        const left = Math.floor((width - clipped.length) / 2);
-        return ' '.repeat(left) + clipped + ' '.repeat(width - clipped.length - left);
+    const displayWidth = value => Array.from(String(value)).reduce((width, char) => {
+        const code = char.codePointAt(0);
+        if (/\p{Mark}/u.test(char) || code === 0x200D || (code >= 0xFE00 && code <= 0xFE0F)) return width;
+        const wide = code >= 0x1100 && (
+            code <= 0x115F || code === 0x2329 || code === 0x232A ||
+            (code >= 0x2E80 && code <= 0xA4CF) ||
+            (code >= 0xAC00 && code <= 0xD7A3) ||
+            (code >= 0xF900 && code <= 0xFAFF) ||
+            (code >= 0xFE10 && code <= 0xFE6F) ||
+            (code >= 0xFF00 && code <= 0xFF60) ||
+            (code >= 0xFFE0 && code <= 0xFFE6) ||
+            (code >= 0x1F000 && code <= 0x1FAFF) ||
+            (code >= 0x20000 && code <= 0x3FFFD)
+        );
+        return width + (wide ? 2 : 1);
+    }, 0);
+    const clipToWidth = (value, width) => {
+        const text = String(value).replace(/\s+/g, ' ').replaceAll('|', '/');
+        if (displayWidth(text) <= width) return text;
+        const suffix = width >= 3 ? '...' : '';
+        const limit = width - displayWidth(suffix);
+        let clipped = '';
+        let used = 0;
+        for (const char of text) {
+            const charWidth = displayWidth(char);
+            if (used + charWidth > limit) break;
+            clipped += char;
+            used += charWidth;
+        }
+        return clipped + suffix;
     };
+    const center = (value, width) => {
+        const clipped = clipToWidth(value, width);
+        const padding = width - displayWidth(clipped);
+        const left = Math.floor(padding / 2);
+        return ' '.repeat(left) + clipped + ' '.repeat(padding - left);
+    };
+    const scoreLabel = score => {
+        let label = formatScore(score);
+        if (displayWidth(label) > 12) {
+            label = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 }).format(score);
+        }
+        if (displayWidth(label) > 12) label = Number(score).toExponential(2);
+        return clipToWidth(label, 12);
+    };
+    const widths = { rank: 5, team: 18, ks: 12, ts: 12 };
     const codeFence = String.fromCharCode(96).repeat(3);
 
     for (let offset = 0; offset < teams.length; offset += 25) {
         const pageTeams = teams.slice(offset, offset + 25);
-        const widths = {
-            rank: Math.max(4, ...pageTeams.map(team => String(team.rank).length)),
-            team: Math.min(20, Math.max(4, ...pageTeams.map(team => team.teamName.length))),
-            ks: Math.max(2, ...pageTeams.map(team => formatScore(team.killScore).length)),
-            ts: Math.max(2, ...pageTeams.map(team => formatScore(team.totalScore).length))
-        };
         const line = values => [
             center(values[0], widths.rank),
             center(values[1], widths.team),
@@ -547,16 +581,16 @@ async function postTournamentScores(message, attachment) {
             ...pageTeams.map(team => line([
                 String(team.rank),
                 team.teamName,
-                formatScore(team.killScore),
-                formatScore(team.totalScore)
+                scoreLabel(team.killScore),
+                scoreLabel(team.totalScore)
             ]))
         ].join('\n');
         const page = Math.floor(offset / 25) + 1;
         const pageCount = Math.ceil(teams.length / 25);
         const embed = new EmbedBuilder()
             .setColor('#5865F2')
-            .setTitle('Tournament Team Scores | Round ' + round + ' / 4')
-            .setDescription('Cumulative scores through this round.\n\n' + codeFence + '\n' + table + '\n' + codeFence)
+            .setTitle('점수표 | Round ' + round + ' / 4')
+            .setDescription('라운드 누적 점수\n\n' + codeFence + '\n' + table + '\n' + codeFence)
             .setFooter({ text: pageCount > 1 ? 'Page ' + page + ' of ' + pageCount + ' | ' + teams.length + ' teams' : teams.length + ' teams' })
             .setTimestamp();
         await message.channel.send({ embeds: [embed] });
@@ -596,7 +630,7 @@ client.on(Events.MessageCreate, async (message) => {
                         await enqueueScoreCsv(message, csvAttachment);
                     } catch (err) {
                         console.error('[SCORE CSV] Processing failed:', err);
-                        await message.reply({ content: 'Could not process this CSV: ' + err.message }).catch(() => {});
+                        await message.reply({ content: 'CSV 파일을 처리할 수 없습니다: ' + err.message }).catch(() => {});
                     }
                     return;
                 }
