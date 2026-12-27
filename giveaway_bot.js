@@ -1,6 +1,7 @@
 // giveaway_bot.js
 const {
     Client,
+    AttachmentBuilder,
     GatewayIntentBits,
     SlashCommandBuilder,
     EmbedBuilder,
@@ -15,7 +16,18 @@ const {
     MessageFlags,
     PermissionFlagsBits
 } = require('discord.js');
-const { MongoClient } = require('mongodb'); 
+const { MongoClient } = require('mongodb');
+const path = require('node:path');
+const { createCanvas, GlobalFonts } = require('@napi-rs/canvas');
+
+const notoFontDir = path.join(path.dirname(require.resolve('@fontsource/noto-sans-kr/package.json')), 'files');
+for (const fontFile of [
+    'noto-sans-kr-latin-400-normal.woff2',
+    'noto-sans-kr-korean-400-normal.woff2',
+    'noto-sans-kr-extra-400-normal.woff2'
+]) {
+    GlobalFonts.registerFromPath(path.join(notoFontDir, fontFile), 'Noto Sans KR');
+}
 const http = require('http');
 require('dotenv').config(); // 📂 [추가] .env 파일 지원
 
@@ -463,6 +475,119 @@ function parseTournamentTeams(csvText) {
     return [...teams.values()].sort((a, b) => a.rank - b.rank || a.teamName.localeCompare(b.teamName));
 }
 
+function wrapCanvasText(context, text, maxWidth) {
+    const lines = [];
+    for (const paragraph of String(text).split(/\r\n|\r|\n/)) {
+        if (paragraph.length === 0) { lines.push(''); continue; }
+        let line = '';
+        for (const character of Array.from(paragraph)) {
+            const candidate = line + character;
+            if (line && context.measureText(candidate).width > maxWidth) {
+                lines.push(line);
+                line = character;
+            } else {
+                line = candidate;
+            }
+        }
+        lines.push(line);
+    }
+    return lines.length ? lines : [''];
+}
+
+function renderScoreTableImage(teams) {
+    const columns = [
+        { key: 'rank', label: 'RANK', width: 110 },
+        { key: 'teamName', label: 'TEAM', width: 540 },
+        { key: 'killScore', label: 'KS', width: 260 },
+        { key: 'totalScore', label: 'TS', width: 260 }
+    ];
+    const horizontalPadding = 36;
+    const innerPadding = 18;
+    const headerHeight = 88;
+    const rowVerticalPadding = 22;
+    const lineHeight = 42;
+    const font = '28px "Noto Sans KR", Arial, sans-serif';
+    const headerFont = 'bold 28px "Noto Sans KR", Arial, sans-serif';
+    const canvasWidth = horizontalPadding * 2 + columns.reduce((sum, column) => sum + column.width, 0);
+    const measureCanvas = createCanvas(canvasWidth, 1);
+    const measureContext = measureCanvas.getContext('2d');
+    measureContext.font = font;
+
+    const rows = teams.map(team => {
+        const values = {
+            rank: String(team.rank),
+            teamName: team.teamName,
+            killScore: formatScore(team.killScore),
+            totalScore: formatScore(team.totalScore)
+        };
+        const cells = columns.map(column => wrapCanvasText(
+            measureContext,
+            values[column.key],
+            column.width - innerPadding * 2
+        ));
+        const lineCount = Math.max(...cells.map(lines => lines.length));
+        return { cells, height: lineCount * lineHeight + rowVerticalPadding * 2 };
+    });
+
+    const canvasHeight = headerHeight + rows.reduce((sum, row) => sum + row.height, 0) + 4;
+    const canvas = createCanvas(canvasWidth, canvasHeight);
+    const context = canvas.getContext('2d');
+    context.fillStyle = '#0b1020';
+    context.fillRect(0, 0, canvasWidth, canvasHeight);
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+
+    context.fillStyle = '#25366b';
+    context.fillRect(0, 0, canvasWidth, headerHeight);
+    context.font = headerFont;
+    context.fillStyle = '#ffffff';
+    let x = horizontalPadding;
+    for (const column of columns) {
+        context.fillText(column.label, x + column.width / 2, headerHeight / 2);
+        x += column.width;
+    }
+
+    let y = headerHeight;
+    rows.forEach((row, rowIndex) => {
+        context.fillStyle = rowIndex % 2 === 0 ? '#111827' : '#172033';
+        context.fillRect(0, y, canvasWidth, row.height);
+        context.font = font;
+        context.fillStyle = '#f8fafc';
+        x = horizontalPadding;
+        row.cells.forEach((lines, columnIndex) => {
+            const column = columns[columnIndex];
+            const firstLineY = y + row.height / 2 - ((lines.length - 1) * lineHeight) / 2;
+            lines.forEach((line, lineIndex) => {
+                context.fillText(line, x + column.width / 2, firstLineY + lineIndex * lineHeight);
+            });
+            x += column.width;
+        });
+        y += row.height;
+    });
+
+    context.strokeStyle = '#475569';
+    context.lineWidth = 2;
+    let xLine = horizontalPadding;
+    context.beginPath();
+    context.moveTo(xLine, 0);
+    context.lineTo(xLine, canvasHeight);
+    for (const column of columns) {
+        xLine += column.width;
+        context.moveTo(xLine, 0);
+        context.lineTo(xLine, canvasHeight);
+    }
+    context.moveTo(0, headerHeight);
+    context.lineTo(canvasWidth, headerHeight);
+    let yLine = headerHeight;
+    for (const row of rows) {
+        yLine += row.height;
+        context.moveTo(0, yLine);
+        context.lineTo(canvasWidth, yLine);
+    }
+    context.stroke();
+    return canvas.toBuffer('image/png');
+}
+
 function formatScore(score) {
     return Number(score.toFixed(2)).toLocaleString('en-US');
 }
@@ -517,83 +642,23 @@ async function postTournamentScores(message, attachment) {
     const teams = combineTournamentScores(previousTeams, currentTeams, round);
     const nextMatch = { round, teams };
 
-    const displayWidth = value => Array.from(String(value)).reduce((width, char) => {
-        const code = char.codePointAt(0);
-        if (/\p{Mark}/u.test(char) || code === 0x200D || (code >= 0xFE00 && code <= 0xFE0F)) return width;
-        const wide = code >= 0x1100 && (
-            code <= 0x115F || code === 0x2329 || code === 0x232A ||
-            (code >= 0x2E80 && code <= 0xA4CF) ||
-            (code >= 0xAC00 && code <= 0xD7A3) ||
-            (code >= 0xF900 && code <= 0xFAFF) ||
-            (code >= 0xFE10 && code <= 0xFE6F) ||
-            (code >= 0xFF00 && code <= 0xFF60) ||
-            (code >= 0xFFE0 && code <= 0xFFE6) ||
-            (code >= 0x1F000 && code <= 0x1FAFF) ||
-            (code >= 0x20000 && code <= 0x3FFFD)
-        );
-        return width + (wide ? 2 : 1);
-    }, 0);
-    const clipToWidth = (value, width) => {
-        const text = String(value).replace(/\s+/g, ' ').replaceAll('|', '/');
-        if (displayWidth(text) <= width) return text;
-        const suffix = width >= 3 ? '...' : '';
-        const limit = width - displayWidth(suffix);
-        let clipped = '';
-        let used = 0;
-        for (const char of text) {
-            const charWidth = displayWidth(char);
-            if (used + charWidth > limit) break;
-            clipped += char;
-            used += charWidth;
-        }
-        return clipped + suffix;
-    };
-    const center = (value, width) => {
-        const clipped = clipToWidth(value, width);
-        const padding = width - displayWidth(clipped);
-        const left = Math.floor(padding / 2);
-        return ' '.repeat(left) + clipped + ' '.repeat(padding - left);
-    };
-    const scoreLabel = score => {
-        let label = formatScore(score);
-        if (displayWidth(label) > 12) {
-            label = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 2 }).format(score);
-        }
-        if (displayWidth(label) > 12) label = Number(score).toExponential(2);
-        return clipToWidth(label, 12);
-    };
-    const widths = { rank: 5, team: 18, ks: 12, ts: 12 };
-    const codeFence = String.fromCharCode(96).repeat(3);
-
-    for (let offset = 0; offset < teams.length; offset += 25) {
-        const pageTeams = teams.slice(offset, offset + 25);
-        const line = values => [
-            center(values[0], widths.rank),
-            center(values[1], widths.team),
-            center(values[2], widths.ks),
-            center(values[3], widths.ts)
-        ].join(' | ');
-        const separator = [widths.rank, widths.team, widths.ks, widths.ts]
-            .map(width => '-'.repeat(width)).join('-+-');
-        const table = [
-            line(['RANK', 'TEAM', 'KS', 'TS']),
-            separator,
-            ...pageTeams.map(team => line([
-                String(team.rank),
-                team.teamName,
-                scoreLabel(team.killScore),
-                scoreLabel(team.totalScore)
-            ]))
-        ].join('\n');
-        const page = Math.floor(offset / 25) + 1;
-        const pageCount = Math.ceil(teams.length / 25);
+    const teamsPerImage = 20;
+    const pageCount = Math.ceil(teams.length / teamsPerImage);
+    for (let offset = 0; offset < teams.length; offset += teamsPerImage) {
+        const page = Math.floor(offset / teamsPerImage) + 1;
+        const pageTeams = teams.slice(offset, offset + teamsPerImage);
+        const fileName = 'tournament-scores-round-' + round + '-page-' + page + '.png';
+        const image = renderScoreTableImage(pageTeams);
         const embed = new EmbedBuilder()
             .setColor('#5865F2')
-            .setTitle('점수표 | Round ' + round + ' / 4')
-            .setDescription('라운드 누적 점수\n\n' + codeFence + '\n' + table + '\n' + codeFence)
-            .setFooter({ text: pageCount > 1 ? 'Page ' + page + ' of ' + pageCount + ' | ' + teams.length + ' teams' : teams.length + ' teams' })
+            .setTitle('Tournament Team Scores | Round ' + round + ' / 4')
+            .setDescription('Cumulative scores through this round.' + (pageCount > 1 ? ' Page ' + page + ' of ' + pageCount + '.' : ''))
+            .setImage('attachment://' + fileName)
             .setTimestamp();
-        await message.channel.send({ embeds: [embed] });
+        await message.channel.send({
+            embeds: [embed],
+            files: [new AttachmentBuilder(image, { name: fileName })]
+        });
     }
 
     if (round === 4) {
