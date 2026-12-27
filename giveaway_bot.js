@@ -2,6 +2,7 @@
 const {
     Client,
     GatewayIntentBits,
+    SlashCommandBuilder,
     EmbedBuilder,
     Partials,
     Events,
@@ -15,30 +16,18 @@ const {
     PermissionFlagsBits
 } = require('discord.js');
 const { MongoClient } = require('mongodb'); 
-const { createClient } = require('@supabase/supabase-js');
 const http = require('http');
 require('dotenv').config(); // 📂 [추가] .env 파일 지원
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const MONGO_URI = process.env.MONGO_URI;
 
-// [추가] Supabase 설정
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const ORDER_CHANNEL_ID = process.env.ORDER_CHANNEL_ID;
 const TIMEOUT_CHANNEL_ID = process.env.TIMEOUT_CHANNEL_ID;
 
 console.log('🛠️ [DEBUG] 환경변수 로드 상태:');
-console.log(`- SUPABASE_URL: ${SUPABASE_URL ? '✅ 설정됨' : '❌ 미설정'}`);
-console.log(`- SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY ? '✅ 설정됨' : '❌ 미설정'}`);
-console.log(`- ORDER_CHANNEL_ID: ${ORDER_CHANNEL_ID ? '✅ 설정됨' : '❌ 미설정'}`);
 console.log(`- TIMEOUT_CHANNEL_ID: ${TIMEOUT_CHANNEL_ID ? '✅ 설정됨' : '❌ 미설정'}`);
 console.log(`- BOT_TOKEN: ${BOT_TOKEN ? '✅ 설정됨' : '❌ 미설정'}`);
 console.log(`- MONGO_URI: ${MONGO_URI ? '✅ 설정됨' : '❌ 미설정'}`);
-
-const supabase = (SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY) 
-    ? createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) 
-    : null;
 
 const client = new Client({
     intents: [
@@ -54,7 +43,9 @@ let eventCollection;
 let participantCollection;
 const countRefreshTimers = new Map();
 const COUNT_REFRESH_DELAY_MS = 3000;
-let historyCollection; // 📂 [추가] 추첨 기록을 저장할 새 컬렉션 변수
+const scoreCsvQueues = new Map();
+let historyCollection;
+let guildSettingsCollection; // 📂 [추가] 추첨 기록을 저장할 새 컬렉션 변수
 
 async function connectToDatabase() {
     try {
@@ -64,7 +55,8 @@ async function connectToDatabase() {
         const db = dbClient.db('GiveawayBotDB'); 
         eventCollection = db.collection('active_events'); 
         participantCollection = db.collection('event_participants');
-        historyCollection = db.collection('draw_history'); // 📂 draw_history 테이블 활성화
+        historyCollection = db.collection('draw_history');
+        guildSettingsCollection = db.collection('guild_settings'); // 📂 draw_history 테이블 활성화
         await participantCollection.createIndex({ eventId: 1, userId: 1 }, { unique: true });
         await migrateEmbeddedParticipants();
         console.log('🌐 MongoDB Atlas 클라우드 데이터베이스 연동 완료!');
@@ -109,53 +101,6 @@ function scheduleCountRefresh(message, eventId) {
     countRefreshTimers.set(eventId, timer);
 }
 
-// [추가] 주문 알림 처리 함수
-async function handleOrderNotification(order) {
-    try {
-        if (!ORDER_CHANNEL_ID) return console.warn('⚠️ ORDER_CHANNEL_ID가 설정되지 않아 주문 알림을 보낼 수 없습니다.');
-        
-        const channel = await client.channels.fetch(ORDER_CHANNEL_ID).catch(() => null);
-        if (!channel) return console.error('❌ 주문 알림 채널을 찾을 수 없습니다.');
-
-        // [추가] 주문 상품 목록 포맷팅
-        let itemsDisplay = order.items_summary || '없음';
-        if (order.order_items && Array.isArray(order.order_items)) {
-            itemsDisplay = order.order_items
-                .map(item => `• ${item.name} (${item.quantity}개)`)
-                .join('\n');
-        }
-
-        const embed = new EmbedBuilder()
-            .setColor('#0099ff')
-            .setTitle(`🔔 새로운 주문 접수 (No. ${order.order_no})`)
-            .addFields(
-                { name: '주문자', value: order.buyer_name || '알 수 없음', inline: true },
-                { name: '입금자명', value: order.depositor_name || order.buyer_name || '알 수 없음', inline: true },
-                { name: '결제 금액', value: `${order.total_amount?.toLocaleString()}원`, inline: true },
-                { name: '연락처', value: order.phone || '없음', inline: true },
-                { name: '주문 상품', value: itemsDisplay },
-                { name: '메모', value: order.memo || '없음' }
-            )
-            .setTimestamp();
-
-        const row = new ActionRowBuilder().addComponents(
-            new ButtonBuilder()
-                .setCustomId(`order_confirm:${order.id}`)
-                .setLabel('입금 확인 (결제 완료)')
-                .setStyle(ButtonStyle.Success),
-            new ButtonBuilder()
-                .setCustomId(`order_cancel:${order.id}`)
-                .setLabel('주문 취소')
-                .setStyle(ButtonStyle.Danger)
-        );
-
-        await channel.send({ embeds: [embed], components: [row] });
-        console.log(`✅ 주문 알림 전송 완료: ${order.order_no}`);
-    } catch (err) {
-        console.error('❌ 주문 알림 발송 중 오류:', err);
-    }
-}
-
 const EVENT_COMMAND = {
     name: '이벤트',
     description: '새로운 이벤트를 생성합니다.',
@@ -171,37 +116,24 @@ const EVENT_COMMAND = {
     ],
 };
 
+const SCORE_CSV_COMMAND = new SlashCommandBuilder()
+    .setName('score-csv')
+    .setDescription('Configure tournament score CSV uploads')
+    .setDefaultMemberPermissions(PermissionFlagsBits.Administrator)
+    .addSubcommand(subcommand => subcommand
+        .setName('set')
+        .setDescription('Use this channel for tournament score CSV uploads'))
+    .addSubcommand(subcommand => subcommand
+        .setName('disable')
+        .setDescription('Disable tournament score CSV uploads in this server'));
+
+
 client.once(Events.ClientReady, async () => {
     console.log(`✅ 봇 로그인 완료: ${client.user.tag}`);
-    await client.application.commands.set([EVENT_COMMAND]);
+    await client.application.commands.set([EVENT_COMMAND, SCORE_CSV_COMMAND.toJSON()]);
     await connectToDatabase(); 
 
-    // [추가] Supabase Realtime 리스너 설정
-    if (supabase) {
-        console.log('🔗 Supabase Realtime 연결 시도 중...');
-        const ordersChannel = supabase.channel('orders_channel');
-        
-        ordersChannel
-            .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, payload => {
-                console.log('📦 [DEBUG] Supabase INSERT 감지됨!');
-                console.log('- Payload:', JSON.stringify(payload, null, 2));
-                handleOrderNotification(payload.new);
-            })
-            .subscribe((status, err) => {
-                console.log(`📡 [DEBUG] Supabase Realtime 구독 상태: ${status}`);
-                if (err) {
-                    console.error('❌ [DEBUG] Supabase 구독 오류:', err);
-                }
-                if (status === 'SUBSCRIBED') {
-                    console.log('✅ [DEBUG] 주문 알림 수신 대기 중... (public.orders table)');
-                }
-                if (status === 'CHANNEL_ERROR') {
-                    console.error('❌ [DEBUG] 채널 에러 발생! Supabase Dashboard에서 "Realtime"이 활성화되어 있는지 확인하세요.');
-                }
-            });
-    } else {
-        console.warn('⚠️ Supabase 설정이 없어 Realtime 기능을 사용할 수 없습니다.');
-    }
+
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
@@ -210,6 +142,25 @@ client.on(Events.InteractionCreate, async (interaction) => {
             return interaction.reply({ content: '❌ 이 명령어는 디스코드 서버 내 채널에서만 사용할 수 있습니다.', flags: [MessageFlags.Ephemeral] });
         }
         return;
+    }
+
+    if (interaction.isChatInputCommand() && interaction.commandName === 'score-csv') {
+        if (!interaction.memberPermissions?.has(PermissionFlagsBits.Administrator)) {
+            return interaction.reply({ content: 'Only server administrators can change this setting.', flags: [MessageFlags.Ephemeral] });
+        }
+        if (interaction.options.getSubcommand() === 'set') {
+            await guildSettingsCollection.updateOne(
+                { guildId: interaction.guildId },
+                { $set: { scoreCsvChannelId: interaction.channelId } },
+                { upsert: true }
+            );
+            return interaction.reply({ content: 'Tournament score CSV uploads are enabled in <#' + interaction.channelId + '>. Upload a .csv file there to post the team standings.', flags: [MessageFlags.Ephemeral] });
+        }
+        await guildSettingsCollection.updateOne(
+            { guildId: interaction.guildId },
+            { $unset: { scoreCsvChannelId: '' } }
+        );
+        return interaction.reply({ content: 'Tournament score CSV uploads are disabled for this server.', flags: [MessageFlags.Ephemeral] });
     }
 
     if (interaction.isChatInputCommand() && interaction.commandName === '이벤트') {
@@ -271,58 +222,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     // [C] 버튼 컴포넌트 상호작용
     if (interaction.isButton()) {
-        // [추가] 주문 확인 버튼 처리
-        if (interaction.customId.startsWith('order_confirm:')) {
-            const orderId = interaction.customId.split(':')[1];
-            await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
-
-            try {
-                // 관리자 페이지와 동일하게 status를 'completed'로 변경하고 취소 사유를 비웁니다.
-                const { error } = await supabase
-                    .from('orders')
-                    .update({ status: 'completed', cancel_reason: null })
-                    .eq('id', orderId);
-
-                if (error) throw error;
-
-                const originalEmbed = interaction.message.embeds[0];
-                const orderNo = originalEmbed.title.match(/No\. (ORD-[\d-]+)/)?.[1] || "알 수 없음";
-                
-                // 관리자 페이지 UI와 동일하게 제목 및 색상 변경
-                const updatedEmbed = EmbedBuilder.from(originalEmbed)
-                    .setTitle(`✅ 결제 완료 (No. ${orderNo})`)
-                    .setColor('#1E40AF') // 관리자 페이지 completed 색상
-                    .setFields(originalEmbed.fields);
-                
-                await interaction.message.edit({ embeds: [updatedEmbed], components: [] });
-                await interaction.editReply({ content: `✅ 주문(No. ${orderNo})이 '결제 완료' 상태로 변경되었습니다.` });
-                console.log(`[COMPLETED] 주문 결제 완료 처리됨: ${orderNo}`);
-            } catch (err) {
-                console.error('입금 확인 처리 중 오류:', err);
-                await interaction.editReply({ content: '❌ 처리 중 오류가 발생했습니다. DB 연결을 확인해주세요.' });
-            }
-            return;
-        }
-
-        // [추가] 주문 취소 버튼 처리 (모달 띄우기)
-        if (interaction.customId.startsWith('order_cancel:')) {
-            const orderId = interaction.customId.split(':')[1];
-            const modal = new ModalBuilder()
-                .setCustomId(`order_cancel_modal:${orderId}`)
-                .setTitle('주문 취소 사유 입력');
-
-            const reasonInput = new TextInputBuilder()
-                .setCustomId('cancel_reason')
-                .setLabel('취소 사유를 입력해주세요')
-                .setStyle(TextInputStyle.Paragraph)
-                .setPlaceholder('예: 재고 부족, 입금 미확인 등')
-                .setRequired(true);
-
-            modal.addComponents(new ActionRowBuilder().addComponents(reasonInput));
-            await interaction.showModal(modal);
-            return;
-        }
-
         const eventId = interaction.message.id;
         const userId = interaction.user.id;
 
@@ -512,80 +411,171 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return;
     }
 
-    // [추가] 주문 취소 모달 제출 처리
-    if (interaction.isModalSubmit() && interaction.customId.startsWith('order_cancel_modal:')) {
-        const orderId = interaction.customId.split(':')[1];
-        const reason = interaction.fields.getTextInputValue('cancel_reason');
 
-        await interaction.deferReply({ flags: [MessageFlags.Ephemeral] });
-
-        try {
-            // 1. 기존 주문 정보 가져오기 (재고 복구를 위해)
-            const { data: order, error: fetchError } = await supabase
-                .from('orders')
-                .select('*')
-                .eq('id', orderId)
-                .single();
-
-            if (fetchError) throw fetchError;
-
-            // 2. 재고 복구 로직 (이미 취소된 상태가 아닐 때만)
-            if (order.status !== 'cancelled') {
-                const items = order.order_items || [];
-                for (const item of items) {
-                    try {
-                        const { data: prod, error: pError } = await supabase
-                            .from('products')
-                            .select('inventory, status')
-                            .eq('id', item.id)
-                            .single();
-                        
-                        if (!pError && prod) {
-                            const restoredInventory = (prod.inventory || 0) + item.quantity;
-                            const updateData = { inventory: restoredInventory };
-                            if (prod.status === 'sold_out' && restoredInventory > 0) {
-                                updateData.status = 'on_sale';
-                            }
-                            await supabase.from('products').update(updateData).eq('id', item.id);
-                        }
-                    } catch (err) {
-                        console.error(`재고 복구 실패 (상품 ID: ${item.id}):`, err);
-                    }
-                }
-            }
-
-            // 3. 주문 상태 업데이트
-            const { error: updateError } = await supabase
-                .from('orders')
-                .update({ status: 'cancelled', cancel_reason: reason })
-                .eq('id', orderId);
-
-            if (updateError) throw updateError;
-
-            // 메시지 수정 (상태 업데이트 및 버튼 제거)
-            const originalEmbed = interaction.message.embeds[0];
-            const orderNo = originalEmbed.title.match(/No\. (ORD-[\d-]+)/)?.[1] || "알 수 없음";
-            
-            const updatedEmbed = EmbedBuilder.from(originalEmbed)
-                .setTitle(`❌ 주문 취소 완료 (No. ${orderNo})`)
-                .setColor('#e74c3c')
-                .addFields({ name: '취소 사유', value: reason });
-            
-            await interaction.message.edit({ embeds: [updatedEmbed], components: [] });
-            await interaction.editReply({ content: `✅ 주문(No. ${orderNo})이 성공적으로 취소되었습니다.` });
-        } catch (err) {
-            console.error('주문 취소 처리 중 오류:', err);
-            await interaction.editReply({ content: '❌ 취소 처리 중 오류가 발생했습니다.' });
-        }
-        return;
-    }
 });
 
 // [추가] 지정 채널 메시지 감지: 비관리자 대상 1시간 타임아웃 및 메시지 삭제 처리
+function parseCsv(text) {
+    const rows = [];
+    let row = [];
+    let cell = '';
+    let inQuotes = false;
+    const input = text.replace(/^\uFEFF/, '');
+    for (let i = 0; i < input.length; i++) {
+        const char = input[i];
+        if (inQuotes) {
+            if (char === '"' && input[i + 1] === '"') { cell += '"'; i++; }
+            else if (char === '"') inQuotes = false;
+            else cell += char;
+        } else if (char === '"' && cell.length === 0) inQuotes = true;
+        else if (char === ',') { row.push(cell); cell = ''; }
+        else if (char === '\n') { row.push(cell.replace(/\r$/, '')); rows.push(row); row = []; cell = ''; }
+        else cell += char;
+    }
+    if (inQuotes) throw new Error('CSV contains an unclosed quoted field.');
+    if (cell.length || row.length) { row.push(cell.replace(/\r$/, '')); rows.push(row); }
+    return rows.filter(values => values.some(value => value.trim() !== ''));
+}
+
+function parseTournamentTeams(csvText) {
+    const rows = parseCsv(csvText);
+    if (rows.length < 2) throw new Error('CSV has no team result rows.');
+    const headers = rows[0].map(value => value.trim().toLowerCase());
+    const required = ['rank', 'teamname', 'tournament kill score', 'tournament total score'];
+    const indexes = Object.fromEntries(required.map(header => [header, headers.indexOf(header)]));
+    const missing = required.filter(header => indexes[header] < 0);
+    if (missing.length) throw new Error('Missing CSV columns: ' + missing.join(', '));
+    const teams = new Map();
+    for (const values of rows.slice(1)) {
+        const teamName = (values[indexes.teamname] || '').trim();
+        const rank = Number((values[indexes.rank] || '').trim());
+        const killScore = Number((values[indexes['tournament kill score']] || '').trim());
+        const totalScore = Number((values[indexes['tournament total score']] || '').trim());
+        if (!teamName) continue;
+        if (![rank, killScore, totalScore].every(Number.isFinite)) throw new Error('Invalid rank or score for team ' + teamName + '.');
+        const existing = teams.get(teamName);
+        if (existing && (existing.rank !== rank || existing.killScore !== killScore || existing.totalScore !== totalScore)) {
+            throw new Error('Conflicting repeated scores for team ' + teamName + '.');
+        }
+        teams.set(teamName, { rank, teamName, killScore, totalScore });
+    }
+    if (!teams.size) throw new Error('CSV contains no valid team results.');
+    return [...teams.values()].sort((a, b) => a.rank - b.rank || a.teamName.localeCompare(b.teamName));
+}
+
+function formatScore(score) {
+    return Number(score.toFixed(2)).toLocaleString('en-US');
+}
+
+function combineTournamentScores(previousTeams, currentTeams, round) {
+    const previousByName = new Map(previousTeams.map(team => [team.teamName, team]));
+    const currentByName = new Map(currentTeams.map(team => [team.teamName, team]));
+    const names = new Set([...previousByName.keys(), ...currentByName.keys()]);
+    const combined = [...names].map(teamName => {
+        const previous = previousByName.get(teamName);
+        const current = currentByName.get(teamName);
+        return {
+            teamName,
+            rank: current?.rank ?? previous?.rank ?? 0,
+            killScore: (previous?.killScore || 0) + (current?.killScore || 0),
+            totalScore: (previous?.totalScore || 0) + (current?.totalScore || 0),
+            roundKillScore: current?.killScore || 0,
+            roundTotalScore: current?.totalScore || 0
+        };
+    });
+
+    combined.sort((a, b) => b.totalScore - a.totalScore || a.teamName.localeCompare(b.teamName));
+    if (round === 1) {
+        combined.sort((a, b) => a.rank - b.rank || a.teamName.localeCompare(b.teamName));
+    } else {
+        let previousScore;
+        let currentRank = 0;
+        combined.forEach((team, index) => {
+            if (team.totalScore !== previousScore) currentRank = index + 1;
+            team.rank = currentRank;
+            previousScore = team.totalScore;
+        });
+    }
+    return combined;
+}
+
+async function postTournamentScores(message, attachment) {
+    const maxBytes = 5 * 1024 * 1024;
+    if (attachment.size > maxBytes) throw new Error('CSV file must be 5 MB or smaller.');
+    const response = await fetch(attachment.url);
+    if (!response.ok) throw new Error('Could not download CSV (HTTP ' + response.status + ').');
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.byteLength > maxBytes) throw new Error('CSV file must be 5 MB or smaller.');
+    const currentTeams = parseTournamentTeams(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+    const guildId = message.guild.id;
+    const setting = await guildSettingsCollection.findOne({ guildId });
+    if (!setting || setting.scoreCsvChannelId !== message.channel.id) throw new Error('Score CSV processing is no longer enabled in this channel.');
+
+    const previousMatch = setting.scoreCsvMatch;
+    const round = previousMatch?.round >= 1 && previousMatch.round < 4 ? previousMatch.round + 1 : 1;
+    const previousTeams = round === 1 ? [] : (previousMatch?.teams || []);
+    const teams = combineTournamentScores(previousTeams, currentTeams, round);
+    const nextMatch = { round, teams };
+
+    for (let offset = 0; offset < teams.length; offset += 25) {
+        const fields = teams.slice(offset, offset + 25).map(team => ({
+            name: ('#' + team.rank + ' · ' + team.teamName).slice(0, 256),
+            value: 'KS: **' + formatScore(team.killScore) + '** (+' + formatScore(team.roundKillScore) + ')\n' +
+                'TS: **' + formatScore(team.totalScore) + '** (+' + formatScore(team.roundTotalScore) + ')',
+            inline: true
+        }));
+        const page = Math.floor(offset / 25) + 1;
+        const pageCount = Math.ceil(teams.length / 25);
+        const embed = new EmbedBuilder()
+            .setColor('#5865F2')
+            .setTitle('Tournament Team Scores · Round ' + round + ' / 4')
+            .setDescription('Cumulative scores; values in parentheses are points earned this round. KS = tournament kill score · TS = tournament total score.')
+            .addFields(fields)
+            .setFooter({ text: pageCount > 1 ? 'Page ' + page + ' of ' + pageCount + ' · ' + teams.length + ' teams' : teams.length + ' teams' })
+            .setTimestamp();
+        await message.channel.send({ embeds: [embed] });
+    }
+
+    if (round === 4) {
+        await guildSettingsCollection.updateOne({ guildId }, { $unset: { scoreCsvMatch: '' } });
+    } else {
+        await guildSettingsCollection.updateOne({ guildId }, { $set: { scoreCsvMatch: nextMatch } });
+    }
+    await message.delete().catch(err => console.error('[SCORE CSV] Could not delete uploaded CSV:', err));
+}
+
+async function enqueueScoreCsv(message, attachment) {
+    const guildId = message.guild.id;
+    const previous = scoreCsvQueues.get(guildId) || Promise.resolve();
+    const task = previous.catch(() => {}).then(() => postTournamentScores(message, attachment));
+    scoreCsvQueues.set(guildId, task);
+    try {
+        await task;
+    } finally {
+        if (scoreCsvQueues.get(guildId) === task) scoreCsvQueues.delete(guildId);
+    }
+}
+
 client.on(Events.MessageCreate, async (message) => {
     try {
         // 서버 채널이 아니거나 봇 메시지인 경우 무시
         if (!message.guild || message.author.bot) return;
+
+        if (message.attachments.size > 0) {
+            const scoreSetting = await guildSettingsCollection.findOne({ guildId: message.guild.id });
+            if (scoreSetting?.scoreCsvChannelId === message.channel.id) {
+                const csvAttachment = message.attachments.find(file => file.name?.toLowerCase().endsWith('.csv'));
+                if (csvAttachment) {
+                    try {
+                        await enqueueScoreCsv(message, csvAttachment);
+                    } catch (err) {
+                        console.error('[SCORE CSV] Processing failed:', err);
+                        await message.reply({ content: 'Could not process this CSV: ' + err.message }).catch(() => {});
+                    }
+                    return;
+                }
+            }
+        }
 
         // 환경변수 TIMEOUT_CHANNEL_ID가 설정되어 있지 않으면 무시
         if (!TIMEOUT_CHANNEL_ID) return;
