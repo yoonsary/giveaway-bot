@@ -772,12 +772,18 @@ function normalizeTeamName(name) {
 }
 
 function rankTeamsByTotalScore(teams) {
-    const sorted = teams.slice().sort((a, b) => b.totalScore - a.totalScore || a.teamName.localeCompare(b.teamName));
+    const sorted = teams.slice().sort(
+        (a, b) => b.totalScore - a.totalScore || b.killScore - a.killScore || a.teamName.localeCompare(b.teamName)
+    );
     let currentRank = 0;
-    let previousScore;
+    let previousTotalScore;
+    let previousKillScore;
     return sorted.map((team, index) => {
-        if (team.totalScore !== previousScore) currentRank = index + 1;
-        previousScore = team.totalScore;
+        if (team.totalScore !== previousTotalScore || team.killScore !== previousKillScore) {
+            currentRank = index + 1;
+        }
+        previousTotalScore = team.totalScore;
+        previousKillScore = team.killScore;
         return { ...team, rank: currentRank };
     });
 }
@@ -895,26 +901,14 @@ function combineTournamentScores(previousTeams, currentTeams, round) {
         return {
             teamName,
             rank: current?.rank ?? previous?.rank ?? 0,
-            killScore: (previous?.killScore || 0) + (current?.killScore || 0),
-            totalScore: (previous?.totalScore || 0) + (current?.totalScore || 0),
+            killScore: Number(((previous?.killScore || 0) + (current?.killScore || 0)).toFixed(2)),
+            totalScore: Number(((previous?.totalScore || 0) + (current?.totalScore || 0)).toFixed(2)),
             roundKillScore: current?.killScore || 0,
             roundTotalScore: current?.totalScore || 0
         };
     });
 
-    combined.sort((a, b) => b.totalScore - a.totalScore || a.teamName.localeCompare(b.teamName));
-    if (round === 1) {
-        combined.sort((a, b) => a.rank - b.rank || a.teamName.localeCompare(b.teamName));
-    } else {
-        let previousScore;
-        let currentRank = 0;
-        combined.forEach((team, index) => {
-            if (team.totalScore !== previousScore) currentRank = index + 1;
-            team.rank = currentRank;
-            previousScore = team.totalScore;
-        });
-    }
-    return combined;
+    return rankTeamsByTotalScore(combined);
 }
 
 async function postTournamentScores(message, attachment) {
